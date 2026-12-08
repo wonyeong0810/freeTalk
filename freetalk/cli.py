@@ -31,10 +31,10 @@ def _load(args) -> Config:
     return cfg
 
 
-async def _with_server(cfg: Config, fn):
+async def _with_server(cfg: Config, fn, llm_cfg=None):
     from .llm import ManagedServer
 
-    server = ManagedServer(cfg.llm)
+    server = ManagedServer(llm_cfg or cfg.llm)
     try:
         await server.ensure()
         return await fn()
@@ -58,8 +58,12 @@ def cmd_talk(args) -> None:
     input_wav = Path(args.input_wav) if args.input_wav else None
     play = args.play or input_wav is None
 
+    from .config import llm_profile
+
+    chat_llm = llm_profile(cfg, cfg.models.chat).llm
+
     async def flow():
-        llm = LLMClient(cfg.llm)
+        llm = LLMClient(chat_llm)
         models = None
         try:
             err = await llm.check()
@@ -89,15 +93,24 @@ def cmd_talk(args) -> None:
             if args.no_analyze:
                 return None
             print("\n대화가 끝났습니다. 피드백을 만드는 중…")
-            return await analyze_session(session_dir, cfg, asr=models.asr, asr_executor=models.asr_ex,
-                                         pronunciation_scorer=models.pronunciation_scorer)
+            from .config import llm_profile
+            from .llm import ManagedServer
+
+            prof = llm_profile(cfg, cfg.models.analysis)
+            analysis_server = ManagedServer(prof.llm)  # no-op when it is the conversation server
+            try:
+                await analysis_server.ensure()
+                return await analyze_session(session_dir, cfg, asr=models.asr, asr_executor=models.asr_ex,
+                                             pronunciation_scorer=models.pronunciation_scorer, llm_profile=prof)
+            finally:
+                analysis_server.stop()
         finally:
             await llm.aclose()
             if models:
                 models.close()
 
     try:
-        report = asyncio.run(_with_server(cfg, flow))
+        report = asyncio.run(_with_server(cfg, flow, llm_cfg=chat_llm))
     except KeyboardInterrupt:
         print("\n중단됨")
         return
@@ -116,8 +129,12 @@ def cmd_app(args) -> None:
 def cmd_analyze(args) -> None:
     from .analysis.run import analyze_session
 
+    from .config import llm_profile
+
     cfg = _load(args)
-    _print_report(asyncio.run(_with_server(cfg, lambda: analyze_session(Path(args.session), cfg))))
+    prof = llm_profile(cfg, cfg.models.analysis)
+    _print_report(asyncio.run(_with_server(
+        cfg, lambda: analyze_session(Path(args.session), cfg, llm_profile=prof), llm_cfg=prof.llm)))
 
 
 def cmd_say(args) -> None:

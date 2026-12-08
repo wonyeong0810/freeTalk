@@ -731,6 +731,7 @@ async function viewSettings() {
       <option value="">시스템 기본 장치${def != null && def >= 0 ? "" : ""}</option>
       ${list.map((d) => `<option value="${d.id}" ${String(cur) === String(d.id) ? "selected" : ""}>${esc(d.name)}</option>`).join("")}
     </select>`;
+  const pick = (id, list, cur) => `<select id="${id}">${list.map((o) => `<option value="${esc(o.id)}" ${o.id === cur ? "selected" : ""}>${esc(o.label)}</option>`).join("")}</select>`;
   view.innerHTML = `<div class="page">
     <div class="page-head"><div><h1>설정</h1><p>대화 중에는 바꿀 수 없어요.</p></div></div>
     <div class="card">
@@ -751,8 +752,16 @@ async function viewSettings() {
       <div class="field"><label>말이 막혔을 때 도움<span class="hint">한동안 말이 없으면 AI가 더 쉬운 질문으로 바꿔 줘요</span></label>
         <select id="help_after_s">${[[0, "끄기"], [6, "6초 후"], [8, "8초 후"], [12, "12초 후"]].map(([v, l]) => `<option value="${v}" ${Number(s.help_after_s) === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>
     </div>
+    <div class="section"><h2 style="margin-bottom:12px">AI 모델</h2>
+    <div class="card">
+      <div class="field"><label>대화 모델<span class="hint">대화 중에 답하는 AI. 바꾸면 모델을 새로 불러와요</span></label>${pick("chat_model", opts.llms, s.chat_model)}</div>
+      <div class="field"><label>피드백 분석 모델<span class="hint">대화가 끝난 뒤 문법·표현을 분석하고 점수를 매기는 AI. 대화 모델과 다르면 분석할 때 모델을 바꿔 불러와요 (시간이 더 걸려요)</span></label>${pick("analysis_model", opts.llms, s.analysis_model)}</div>
+      <div class="field"><label>음성 인식 (대화 중)<span class="hint">내 말을 실시간으로 알아듣는 모델</span></label>${pick("asr_model", opts.asr_models, s.asr_model)}</div>
+      <div class="field"><label>음성 인식 (분석)<span class="hint">대화 후 녹음을 다시 정밀하게 듣는 모델</span></label>${pick("analysis_asr_model", opts.asr_models, s.analysis_asr_model)}</div>
+      <p class="muted small" style="margin:0">목록에는 기본 모델, <code>freetalk.toml</code>의 <code>[llm_profiles]</code>, 설치된 Ollama 모델이 나와요.</p>
+    </div></div>
     <div class="section row" style="justify-content:flex-end"><button class="btn primary" id="save">저장</button></div>
-    <p class="muted small">대화 모델: ${esc(opts.model)}${opts.test_mode ? " · 테스트 입력 모드" : ""}</p>
+    <p class="muted small">${opts.test_mode ? "테스트 입력 모드" : ""}</p>
   </div>`;
 
   const offMic = onMessage((m) => {
@@ -800,6 +809,8 @@ async function viewSettings() {
       await api("/api/settings", { method: "PUT", body: {
         input_device: dev("input_device"), output_device: dev("output_device"), voice: $("#voice").value,
         tts_speed: +$("#tts_speed").value, patience_scale: +$("#patience_scale").value, help_after_s: +$("#help_after_s").value,
+        chat_model: $("#chat_model").value, analysis_model: $("#analysis_model").value,
+        asr_model: $("#asr_model").value, analysis_asr_model: $("#analysis_asr_model").value,
       } });
       await getOptions(true);
       toast("저장했어요");

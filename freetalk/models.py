@@ -84,7 +84,7 @@ class WhisperASR:
         return result
 
     def text(self, audio: np.ndarray) -> str:
-        return self.transcribe(audio).text
+        return self.transcribe(audio, prompt=self.cfg.prompt or None).text
 
     def warmup(self) -> None:
         self.transcribe(np.zeros(16000, dtype=np.float32))

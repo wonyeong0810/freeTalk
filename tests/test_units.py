@@ -289,3 +289,19 @@ def test_acoustic_findings_on_misheard_words_are_dropped():
               "expected": "f", "heard": "p", "strength": None, "source": "transcript"}]
     p = summarize_pronunciation([{"words": words, "issues": acoustic}], moved)
     assert [g["label"] for g in p["by_type"]] == ["f → p"]
+
+
+def test_llm_profiles_resolve_over_the_default():
+    from freetalk.config import Config, llm_profile
+
+    cfg = Config()
+    cfg.llm.model, cfg.analysis.llm_extra = "bonsai", {"think": 1}
+    cfg.llm_profiles = {"q": {"label": "Q", "model": "qwen", "base_url": "http://x:1", "analysis_extra": {"a": 1}}}
+    d = llm_profile(cfg, "default")
+    assert d.llm is cfg.llm and d.analysis_extra == {"think": 1}
+    q = llm_profile(cfg, "q")
+    assert (q.label, q.llm.model, q.llm.base_url, q.analysis_extra) == ("Q", "qwen", "http://x:1", {"a": 1})
+    assert cfg.llm.model == "bonsai" and cfg.llm_profiles["q"]["label"] == "Q"  # not mutated
+    o = llm_profile(cfg, "ollama:gemma4:12b")
+    assert (o.llm.backend, o.llm.model, o.llm.server_command) == ("ollama", "gemma4:12b", [])
+    assert llm_profile(cfg, "missing").name == "default"

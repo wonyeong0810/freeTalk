@@ -67,4 +67,5 @@ def run_app(cfg: Config, *, port: int = 8765, browser: bool = False, test_input:
         server.should_exit = True
         thread.join(timeout=30)
         if thread.is_alive():  # shutdown hung: at least do not leave the LLM server running
-            app.state.ft.server.stop()
+            for srv in app.state.ft.servers.values():
+                srv.stop()

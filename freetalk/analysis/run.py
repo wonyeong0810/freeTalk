@@ -8,7 +8,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..audio import load_audio
-from ..config import Config
+from ..config import Config, LLMProfile
+from ..config import llm_profile as resolve_profile
 from ..dialog import Transcript
 from ..events import read_events
 from ..llm import LLMClient
@@ -122,7 +123,8 @@ def check_pronunciation(user_wav: Path, utterances: list[dict[str, Any]], get_sc
 
 async def analyze_session(session_dir: Path, cfg: Config, progress: Callable[[str], None] = print,
                           asr: Any = None, asr_executor: Any = None,
-                          pronunciation_scorer: Callable[[], Any] | None = None) -> Path:
+                          pronunciation_scorer: Callable[[], Any] | None = None,
+                          llm_profile: LLMProfile | None = None) -> Path:
     """asr/asr_executor: reuse the live session's recognizer when it is the same model as the analysis one.
     pronunciation_scorer: factory returning a cached scorer (the app keeps it loaded between sessions)."""
     import asyncio
@@ -149,18 +151,19 @@ async def analyze_session(session_dir: Path, cfg: Config, progress: Callable[[st
             progress(f"  발음 확인 실패: {e}")
             pronunciation = {"error": str(e)}
 
-    llm = LLMClient(cfg.llm)
+    prof = llm_profile or resolve_profile(cfg, cfg.models.analysis)
+    llm = LLMClient(prof.llm)
     try:
         err = await llm.check()
         if err:
             raise RuntimeError(err)
-        model = cfg.analysis.llm_model or cfg.llm.model
+        model = cfg.analysis.llm_model or prof.llm.model
         progress("문법·표현 분석 중…")
         ac = cfg.analysis
         grammar = await analyze_grammar(llm, utterances, model=model, batch_size=ac.batch_size,
                                         low_conf=ac.low_confidence, num_ctx=ac.num_ctx,
-                                        max_tokens=ac.max_tokens, extra=ac.llm_extra,
-                                        fallback_extra=cfg.llm.extra, progress=progress)
+                                        max_tokens=ac.max_tokens, extra=prof.analysis_extra,
+                                        fallback_extra=prof.llm.extra, progress=progress)
         if pron_results is not None:
             from .pronunciation import misheard_words, summarize_pronunciation
 
@@ -170,8 +173,8 @@ async def analyze_session(session_dir: Path, cfg: Config, progress: Callable[[st
         try:
             summary = await summarize(llm, fluency, grammar, pronunciation=pronunciation, model=model,
                                       num_ctx=ac.num_ctx,
-                                      max_tokens=ac.max_tokens, extra=ac.llm_extra,
-                                      fallback_extra=cfg.llm.extra)
+                                      max_tokens=ac.max_tokens, extra=prof.analysis_extra,
+                                      fallback_extra=prof.llm.extra)
         except Exception as e:  # noqa: BLE001
             progress(f"  요약 생성 실패: {e}")
             summary = {}
@@ -185,7 +188,7 @@ async def analyze_session(session_dir: Path, cfg: Config, progress: Callable[[st
             try:
                 exam = await score_exam(llm, exam_def, rows, fluency=fluency, accuracy=acc,
                                         pronunciation=pronunciation, model=model, num_ctx=ac.num_ctx,
-                                        max_tokens=ac.max_tokens, extra=ac.llm_extra, fallback_extra=cfg.llm.extra)
+                                        max_tokens=ac.max_tokens, extra=prof.analysis_extra, fallback_extra=prof.llm.extra)
             except Exception as e:  # noqa: BLE001
                 progress(f"  점수 계산 실패: {e}")
                 exam = {"exam": exam_def["exam"], "label": exam_def["label"], "error": str(e), "questions": rows}

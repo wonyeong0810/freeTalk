@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import tomllib
-from dataclasses import dataclass, field, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +54,9 @@ class ASRConfig:
     device: str = "cuda"
     compute_type: str = "float16"
     beam_size: int = 1
+    # Live recognition: a disfluent, mixed-language prompt makes Whisper write what was actually said
+    # (fillers, broken grammar, Korean names) instead of a cleaned-up guess.
+    prompt: str = "Um, so I, uh, I watched 런닝맨 with, like, my friend Minjun. It was, uh, it was so fun."
 
 
 @dataclass
@@ -110,6 +113,13 @@ class SessionConfig:
 
 
 @dataclass
+class ModelChoice:
+    """Which LLM profile to use. "default" is the [llm] section; others are [llm_profiles.<name>] or "ollama:<model>"."""
+    chat: str = "default"
+    analysis: str = "default"
+
+
+@dataclass
 class Config:
     audio: AudioConfig = field(default_factory=AudioConfig)
     vad: VADConfig = field(default_factory=VADConfig)
@@ -120,6 +130,10 @@ class Config:
     tts: TTSConfig = field(default_factory=TTSConfig)
     analysis: AnalysisConfig = field(default_factory=AnalysisConfig)
     session: SessionConfig = field(default_factory=SessionConfig)
+    models: ModelChoice = field(default_factory=ModelChoice)
+    # Extra LLMs selectable in the settings screen. Each entry overrides [llm] fields, plus optional
+    # "label" and "analysis_extra" (request fields for post-session analysis with this model).
+    llm_profiles: dict = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: str | Path | None = None) -> "Config":
@@ -131,6 +145,32 @@ class Config:
             with open(path, "rb") as f:
                 _merge(cfg, tomllib.load(f))
         return cfg
+
+
+OLLAMA_URL = "http://127.0.0.1:11434"
+
+
+@dataclass
+class LLMProfile:
+    name: str
+    label: str
+    llm: LLMConfig
+    analysis_extra: dict
+
+
+def llm_profile(cfg: Config, name: str) -> LLMProfile:
+    """Resolve a profile name to a full LLM config. Unknown names fall back to the default [llm]."""
+    if name.startswith("ollama:"):
+        model = name.split(":", 1)[1]
+        llm = replace(cfg.llm, backend="ollama", base_url=OLLAMA_URL, model=model, api_key="", think=False,
+                      extra={}, server_command=[])
+        return LLMProfile(name, f"{model} (Ollama)", llm, {"think": True})
+    p = dict(cfg.llm_profiles.get(name) or {})
+    if name == "default" or not p:
+        return LLMProfile("default", f"{cfg.llm.model} (기본)", cfg.llm, cfg.analysis.llm_extra)
+    label = p.pop("label", name)
+    analysis_extra = p.pop("analysis_extra", {})
+    return LLMProfile(name, label, replace(cfg.llm, **p), analysis_extra)
 
 
 LEVELS = {

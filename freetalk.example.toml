@@ -42,3 +42,18 @@ voice = "af_heart"              # Kokoro voices: af_heart, af_bella, am_michael,
 [audio]
 # input_device = 1              # see: freetalk devices
 # output_device = 3
+
+# Models selectable in Settings → AI 모델. "default" is the [llm] section above; installed Ollama models are
+# listed automatically. Each profile overrides [llm] fields; "analysis_extra" replaces [analysis.llm_extra].
+# [models]
+# chat = "default"
+# analysis = "default"
+#
+# [llm_profiles.qwen]
+# label = "Qwen3 14B (llama.cpp)"
+# base_url = "http://127.0.0.1:8082"
+# model = "qwen"
+# server_command = ["C:/path/to/llama-server.exe", "-m", "C:/models/Qwen3-14B-Q4_K_M.gguf", "-ngl", "99",
+#                   "-c", "16384", "--port", "8082", "--alias", "qwen", "--jinja"]
+# extra = { chat_template_kwargs = { enable_thinking = false } }
+# analysis_extra = { chat_template_kwargs = { enable_thinking = true } }

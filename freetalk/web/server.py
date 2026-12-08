@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from ..analysis.run import analyze_session
-from ..config import Config
+from ..config import OLLAMA_URL, Config, LLMProfile, llm_profile
 from ..exam import EXAMS
 from ..llm import LLMClient, ManagedServer
 from ..session import Models, run_session, warm_llm
@@ -52,7 +52,19 @@ SETTINGS = {
     "help_after_s": ("turn", "help_after_s"),
     "input_device": ("audio", "input_device"),
     "output_device": ("audio", "output_device"),
+    "chat_model": ("models", "chat"),
+    "analysis_model": ("models", "analysis"),
+    "asr_model": ("asr", "model"),
+    "analysis_asr_model": ("analysis", "asr_model"),
 }
+
+ASR_MODELS = [
+    {"id": "large-v3-turbo", "label": "large-v3-turbo (기본, 빠르고 정확)"},
+    {"id": "large-v3", "label": "large-v3 (가장 정확, 느림)"},
+    {"id": "distil-large-v3", "label": "distil-large-v3 (빠름)"},
+    {"id": "medium.en", "label": "medium.en (가벼움)"},
+    {"id": "small.en", "label": "small.en (아주 가벼움, 부정확)"},
+]
 
 
 class Hub:
@@ -91,7 +103,9 @@ class FreeTalkApp:
         self.current: str | None = None
         self.models: Models | None = None
         self.llm: LLMClient | None = None
-        self.server = ManagedServer(cfg.llm)
+        self.servers: dict[str, ManagedServer] = {}  # by base_url
+        self.llm_name: str | None = None  # profile self.llm talks to
+        self._ollama_loaded: set[str] = set()
         self.task: asyncio.Task | None = None
         self.stop_event: asyncio.Event | None = None
         self.mic_testing = False
@@ -107,15 +121,8 @@ class FreeTalkApp:
 
     async def _init(self) -> None:
         try:
-            self.set_status("loading", "LLM 서버 준비 중")
-            await self.server.ensure()
-            self.llm = LLMClient(self.cfg.llm)
-            err = await self.llm.check()
-            if err:
-                raise RuntimeError(err)
+            await self.use_chat_llm()
             self.models = await Models.load(self.cfg, progress=lambda m: self.set_status("loading", m))
-            self.set_status("loading", "LLM 준비 중")
-            await warm_llm(self.llm)
             self.set_status("ready", "")
         except Exception as e:  # noqa: BLE001
             self.set_status("error", str(e))
@@ -130,7 +137,9 @@ class FreeTalkApp:
                 self.task.cancel()
         if self.llm:
             await self.llm.aclose()
-        self.server.stop()
+        for srv in self.servers.values():
+            srv.stop()
+        await self._unload_ollama(keep=None)
         if self.models:
             self.models.close()
 
@@ -141,6 +150,93 @@ class FreeTalkApp:
     def status_dict(self) -> dict[str, Any]:
         return {"status": self.status, "message": self.message, "session": self.current,
                 "topic_label": self.cfg.session.topic_label}
+
+    # ---------------------------------------------------------------- models
+
+    async def _unload_ollama(self, keep: str | None) -> None:
+        """Ollama keeps a model in VRAM for a while; free it before another model needs the GPU."""
+        import httpx
+
+        for model in list(self._ollama_loaded):
+            if model == keep:
+                continue
+            try:
+                async with httpx.AsyncClient(timeout=10) as c:
+                    await c.post(f"{OLLAMA_URL}/api/generate", json={"model": model, "keep_alive": 0})
+            except Exception:  # noqa: BLE001
+                pass
+            self._ollama_loaded.discard(model)
+
+    async def activate_llm(self, name: str, status: str) -> LLMProfile:
+        """Make profile `name` reachable: stop other LLM servers we started (VRAM), start this one if needed."""
+        prof = llm_profile(self.cfg, name)
+        url = prof.llm.base_url
+        for other_url, srv in self.servers.items():
+            if other_url != url:
+                srv.stop()
+        await self._unload_ollama(keep=prof.llm.model if prof.llm.backend == "ollama" else None)
+        if url not in self.servers or self.servers[url].cfg.server_command != prof.llm.server_command:
+            self.servers[url] = ManagedServer(prof.llm)
+        self.set_status(status, f"{prof.label} 준비 중")
+        await self.servers[url].ensure()
+        probe = LLMClient(prof.llm)
+        try:
+            err = await probe.check()
+        finally:
+            await probe.aclose()
+        if err:
+            raise RuntimeError(err)
+        if prof.llm.backend == "ollama":
+            self._ollama_loaded.add(prof.llm.model)
+        if self.llm_name != prof.name and self.llm is not None:
+            await self.llm.aclose()
+            self.llm, self.llm_name = None, None
+        return prof
+
+    async def use_chat_llm(self, status: str = "loading") -> None:
+        name = self.cfg.models.chat
+        if self.llm is not None and self.llm_name == name:
+            return
+        prof = await self.activate_llm(name, status)
+        self.llm, self.llm_name = LLMClient(prof.llm), prof.name
+        self.set_status(status, "LLM 준비 중")
+        await warm_llm(self.llm)
+
+    async def _apply_model_changes(self, before: dict[str, Any]) -> None:
+        try:
+            if self.models and before["asr_model"] != self.cfg.asr.model:
+                from ..models import WhisperASR
+
+                self.set_status("loading", f"음성 인식 모델 로드 중 ({self.cfg.asr.model})")
+                loop = asyncio.get_running_loop()
+                old = self.models.asr
+                self.models.asr = None
+                del old
+                asr = await loop.run_in_executor(self.models.asr_ex, WhisperASR, self.cfg.asr)
+                await loop.run_in_executor(self.models.asr_ex, asr.warmup)
+                self.models.asr = asr
+            if before["chat_model"] != self.cfg.models.chat:
+                await self.use_chat_llm()
+            self.set_status("ready", "")
+        except Exception as e:  # noqa: BLE001
+            self.set_status("error", f"모델을 바꾸지 못했어요: {e}")
+
+    def llm_choices(self) -> list[dict[str, str]]:
+        names = ["default", *(n for n in self.cfg.llm_profiles if n != "default")]
+        out = [{"id": n, "label": llm_profile(self.cfg, n).label} for n in names]
+        try:
+            import httpx
+
+            tags = httpx.get(f"{OLLAMA_URL}/api/tags", timeout=0.8).json().get("models", [])
+            out += [{"id": f"ollama:{m['name']}", "label": f"{m['name']} (Ollama)"} for m in tags]
+        except Exception:  # noqa: BLE001
+            pass
+        known = {o["id"] for o in out}
+        for n in (self.cfg.models.chat, self.cfg.models.analysis):  # keep a saved choice visible
+            if n not in known:
+                out.append({"id": n, "label": llm_profile(self.cfg, n).label})
+                known.add(n)
+        return out
 
     # ---------------------------------------------------------------- settings
 
@@ -161,7 +257,16 @@ class FreeTalkApp:
                 pass
 
     def save_settings(self, values: dict[str, Any]) -> dict[str, Any]:
+        before = self.settings()
+        reload_keys = ("asr_model", "chat_model")
+        if any(k in values and values[k] != before[k] for k in reload_keys) and (
+                self.status not in ("ready", "error") or self.models is None):
+            raise HTTPException(409, "지금은 모델을 바꿀 수 없어요. 준비가 끝난 뒤 다시 저장하세요")
         self.apply_settings(values)
+        changed = before["asr_model"] != self.cfg.asr.model or before["chat_model"] != self.cfg.models.chat
+        if changed and self.status in ("ready", "error") and self.models is not None:
+            self.set_status("loading", "모델 바꾸는 중")
+            asyncio.get_running_loop().create_task(self._apply_model_changes(before))
         self.settings_path.parent.mkdir(parents=True, exist_ok=True)
         self.settings_path.write_text(json.dumps(self.settings(), ensure_ascii=False, indent=2), encoding="utf-8")
         return self.settings()
@@ -189,8 +294,16 @@ class FreeTalkApp:
         self.task = asyncio.create_task(self._run_session(self.stop_event))
 
     async def _run_session(self, stop: asyncio.Event) -> None:
-        assert self.models and self.llm
+        assert self.models
         session_dir: Path | None = None
+        try:
+            await self.use_chat_llm(status="talking")  # analysis may have switched to another model
+        except Exception as e:  # noqa: BLE001
+            self.hub.publish({"type": "session_failed", "message": f"대화 모델을 준비하지 못했어요: {e}"})
+            self.stop_event = None
+            self.set_status("ready", "")
+            return
+        self.set_status("talking", "대화 준비 중")
 
         def forward(ev: dict[str, Any]) -> None:
             if ev["type"] == "session_start":
@@ -217,9 +330,11 @@ class FreeTalkApp:
         self.set_status("analyzing", "피드백 만드는 중")
         progress = lambda m: self.hub.publish({"type": "analysis", "session": session_dir.name, "message": m})  # noqa: E731
         try:
+            prof = await self.activate_llm(self.cfg.models.analysis, "analyzing")
+            self.set_status("analyzing", "피드백 만드는 중")
             await analyze_session(session_dir, self.cfg, progress=progress,
                                   asr=self.models.asr, asr_executor=self.models.asr_ex,
-                                  pronunciation_scorer=self.models.pronunciation_scorer)
+                                  pronunciation_scorer=self.models.pronunciation_scorer, llm_profile=prof)
             self.hub.publish({"type": "analysis_done", "session": session_dir.name})
         except Exception as e:  # noqa: BLE001
             self.hub.publish({"type": "analysis_failed", "session": session_dir.name, "message": str(e)})
@@ -396,7 +511,7 @@ def create_app(cfg: Config, test_input: Path | None = None) -> FastAPI:
             devices = list_devices()
         except Exception as e:  # noqa: BLE001
             devices = {"inputs": [], "outputs": [], "error": str(e)}
-        return {"modes": MODES, "voices": VOICES, "settings": ft.settings(), "devices": devices,
+        return {"modes": MODES, "llms": ft.llm_choices(), "asr_models": ASR_MODELS, "voices": VOICES, "settings": ft.settings(), "devices": devices,
                 "test_mode": test_input is not None, "model": cfg.llm.model}
 
     @app.put("/api/settings")

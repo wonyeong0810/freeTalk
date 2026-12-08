@@ -1,0 +1,130 @@
+"""Render the analysis as a Korean Markdown report."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from .grammar import ERROR_TYPES
+
+
+def ts(seconds: float) -> str:
+    s = int(seconds)
+    return f"{s // 60:02d}:{s % 60:02d}"
+
+
+def _fmt(v: Any, unit: str = "") -> str:
+    return "-" if v is None else f"{v}{unit}"
+
+
+def _delta(cur: Any, prev: Any, higher_is_better: bool) -> str:
+    if cur is None or prev is None:
+        return ""
+    d = round(cur - prev, 2)
+    if d == 0:
+        return " (변화 없음)"
+    better = (d > 0) == higher_is_better
+    return f" ({'+' if d > 0 else ''}{d}, {'좋아짐' if better else '나빠짐'})"
+
+
+def render(a: dict[str, Any]) -> str:
+    f = a["fluency"]
+    acc = a["accuracy"]
+    prev = a.get("previous") or {}
+    pf = prev.get("fluency", {})
+    pa = prev.get("accuracy", {})
+    s = a.get("summary") or {}
+    out: list[str] = []
+    w = out.append
+
+    w(f"# 영어 회화 피드백 ({a['session']['started_at'][:16].replace('T', ' ')})\n")
+    w(f"- 주제: {a['session']['topic']}  ·  난이도: {a['session']['level']}")
+    w(f"- 대화 시간: {ts(a['session']['duration_s'])}  ·  내 발화 {acc['utterances']}개, {f['words']}단어\n")
+
+    if s.get("overall_ko"):
+        w("## 한눈에 보기\n")
+        w(s["overall_ko"] + "\n")
+
+    w("## 지표\n")
+    w("| 구분 | 지표 | 이번 세션 | 참고 |")
+    w("|---|---|---|---|")
+    w(f"| 정확성 | 오류 없는 발화 비율 | {_fmt(acc['error_free_ratio_pct'], '%')}{_delta(acc['error_free_ratio_pct'], pa.get('error_free_ratio_pct'), True)} | |")
+    w(f"| 정확성 | 100단어당 오류 | {_fmt(acc['errors_per_100_words'])}{_delta(acc['errors_per_100_words'], pa.get('errors_per_100_words'), False)} | 중요 오류 {acc['major_errors']}개 |")
+    w(f"| 유창성 | 말 속도 | {_fmt(f['wpm'], ' WPM')}{_delta(f['wpm'], pf.get('wpm'), True)} | 쉼 포함 |")
+    w(f"| 유창성 | 조음 속도 | {_fmt(f['articulation_wpm'], ' WPM')} | 쉼 제외 |")
+    w(f"| 유창성 | 평균 연속 발화 길이 | {_fmt(f['mean_length_of_run'], '단어')}{_delta(f['mean_length_of_run'], pf.get('mean_length_of_run'), True)} | 쉬지 않고 이어 말한 단어 수 |")
+    w(f"| 유창성 | 문장 중간 쉼 | {f['mid_clause_pauses']}회 (평균 {_fmt(f['mid_clause_pause_mean_s'], '초')}) | 단어·문법을 찾느라 멈춘 지점 |")
+    w(f"| 유창성 | 1초 이상 긴 쉼 | {f['long_pauses']}회{_delta(f['long_pauses'], pf.get('long_pauses'), False)} | |")
+    w(f"| 유창성 | 필러 (um, uh…) | {f['fillers']}회, 100단어당 {_fmt(f['fillers_per_100'])}{_delta(f['fillers_per_100'], pf.get('fillers_per_100'), False)} | |")
+    w(f"| 유창성 | 반복 / 끊긴 단어 | {f['repetitions']}회 / {f['fragments']}회 | |")
+    w(f"| 어휘 | 서로 다른 단어 수 | {f['unique_words']}개 | |")
+    w(f"| 어휘 | 어휘 다양도 (MATTR) | {_fmt(f['mattr'])}{_delta(f['mattr'], pf.get('mattr'), True)} | 0~1, 높을수록 다양 |")
+    w(f"| 반응 | AI 말이 끝난 뒤 말 시작까지 | 평균 {_fmt(f['response_latency_mean_s'], '초')} | |")
+    w("")
+    if s.get("fluency_comment_ko"):
+        w(s["fluency_comment_ko"] + "\n")
+
+    if s.get("priorities_ko"):
+        w("## 가장 먼저 고칠 3가지\n")
+        for i, p in enumerate(s["priorities_ko"][:3], 1):
+            w(f"{i}. {p}")
+        w("")
+
+    with_errors = [g for g in a["grammar"] if g["errors"]]
+    w(f"## 문법 오류 ({sum(len(g['errors']) for g in with_errors)}개)\n")
+    failed = [g for g in a["grammar"] if g.get("failed")]
+    if failed:
+        w(f"> ⚠️ 발화 {len(failed)}개는 분석하지 못했습니다 (LLM 응답 오류). 다시 분석하면 재시도합니다.\n")
+    if not with_errors and not failed:
+        w("발견된 문법 오류가 없습니다.\n")
+    for g in with_errors:
+        w(f"**[{ts(g['start'])}]** {g['original']}")
+        for e in g["errors"]:
+            flag = " ⚠️ 음성 인식 불확실, 녹음으로 확인 필요" if e["uncertain"] else ""
+            sev = "중요" if e["severity"] == "major" else "가벼움"
+            w(f"- `{e['span']}` → `{e['correction']}` · {ERROR_TYPES.get(e['type'], e['type'])} · {sev}{flag}")
+            if e["explanation_ko"]:
+                w(f"  - {e['explanation_ko']}")
+        w(f"- 고친 문장: {g['corrected']}\n")
+
+    if f["long_pause_list"]:
+        w("## 막힌 지점\n")
+        w("1초 이상 멈춘 곳입니다. ⏸ 위치에서 다음 말을 찾느라 멈췄습니다.\n")
+        for p in f["long_pause_list"][:10]:
+            kind = "문장 중간" if p["kind"] == "mid_clause" else "문장 사이"
+            w(f"- [{ts(p['t'])}] …{p['before']} ⏸ **{p['duration']}초** {p['after']}… ({kind})")
+        w("")
+
+    stumbles = f["repetition_list"] or f["fragment_list"] or any(g["self_corrections"] for g in a["grammar"])
+    if stumbles or f["filler_breakdown"]:
+        w("## 버벅인 부분\n")
+        if f["filler_breakdown"]:
+            w("- 필러: " + ", ".join(f"{k} {v}회" for k, v in f["filler_breakdown"].items()))
+        if f["repetition_list"]:
+            w("- 반복: " + ", ".join(f"\"{r['text']}\"" for r in f["repetition_list"][:10]))
+        corrections = [c for g in a["grammar"] for c in g["self_corrections"]]
+        if corrections:
+            w("- 말하다 고친 부분 (스스로 고친 건 좋은 신호예요): " + ", ".join(f"\"{c}\"" for c in corrections[:10]))
+        w("")
+
+    natural = [g for g in a["grammar"] if g["natural_alternative"]]
+    if natural:
+        w("## 더 자연스러운 표현\n")
+        for g in natural[:12]:
+            w(f"- [{ts(g['start'])}] {g['corrected']}\n  → **{g['natural_alternative']}**")
+        w("")
+
+    if s.get("strengths_ko"):
+        w("## 잘한 점\n")
+        for x in s["strengths_ko"]:
+            w(f"- {x}")
+        w("")
+
+    practice = [g for g in a["grammar"] if g["errors"] or g["natural_alternative"]][:5]
+    if practice:
+        w("## 다시 말해보기\n")
+        w("아래 문장을 소리 내어 말해 보세요.\n")
+        for g in practice:
+            w(f"- {g['natural_alternative'] or g['corrected']}")
+        w("")
+
+    return "\n".join(out)

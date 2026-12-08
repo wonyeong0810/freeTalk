@@ -1,0 +1,702 @@
+"use strict";
+
+/* ================================================================ helpers */
+
+const $ = (sel, el = document) => el.querySelector(sel);
+const $$ = (sel, el = document) => [...el.querySelectorAll(sel)];
+const view = $("#view");
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const ICON_PLAY = '<svg viewBox="0 0 12 12"><path d="M2 1l9 5-9 5z"/></svg>';
+const LEVELS = [["beginner", "초급"], ["intermediate", "중급"], ["advanced", "고급"]];
+const LEVEL_TXT = Object.fromEntries(LEVELS);
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    method: opts.method || "GET",
+    headers: opts.body ? { "Content-Type": "application/json" } : {},
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  if (!res.ok) {
+    let msg = res.statusText;
+    try { msg = (await res.json()).detail || msg; } catch { /* not json */ }
+    throw new Error(msg);
+  }
+  return res.headers.get("content-type")?.includes("json") ? res.json() : res;
+}
+
+function toast(msg) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => t.classList.remove("show"), 2400);
+}
+
+function fmtTime(sec) {
+  sec = Math.max(0, Math.floor(sec || 0));
+  return `${String(Math.floor(sec / 60)).padStart(2, "0")}:${String(sec % 60).padStart(2, "0")}`;
+}
+
+function fmtDate(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  return `${d.getMonth() + 1}월 ${d.getDate()}일 ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+const prefs = (() => {
+  const defaults = { showAi: true, showMe: true };
+  try { return { ...defaults, ...JSON.parse(localStorage.getItem("freetalk.prefs") || "{}") }; } catch { return defaults; }
+})();
+function savePrefs() { try { localStorage.setItem("freetalk.prefs", JSON.stringify(prefs)); } catch { /* storage blocked */ } }
+
+/* ================================================================ live connection */
+
+const store = { status: { status: "loading", message: "" }, options: null, topic: "free", custom: "", level: null };
+const listeners = new Set();
+let unmount = null;
+
+let disconnected = false;
+
+function connect() {
+  const ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.onmessage = (e) => {
+    const msg = JSON.parse(e.data);
+    if (msg.type === "status") setStatus(msg);
+    listeners.forEach((fn) => fn(msg));
+  };
+  ws.onopen = () => {
+    if (disconnected) { disconnected = false; route(); }  // reload the view after the server came back
+  };
+  ws.onclose = () => {
+    disconnected = true;
+    setStatus({ status: "error", message: "앱 서버와 연결이 끊겼어요. 다시 연결하는 중…" });
+    setTimeout(connect, 1500);
+  };
+}
+
+const STATUS_TXT = {
+  loading: (m) => m || "불러오는 중",
+  ready: () => "준비됨",
+  talking: () => "대화 중",
+  analyzing: () => "피드백 만드는 중",
+  error: (m) => m || "오류",
+};
+
+function setStatus(s) {
+  store.status = s;
+  const pill = $("#status-pill");
+  pill.dataset.s = s.status;
+  $(".txt", pill).textContent = (STATUS_TXT[s.status] || (() => s.status))(s.message);
+  pill.title = s.message || "";
+  $(".app").classList.toggle("locked", s.status === "talking");
+  if (s.status === "talking" && !location.hash.startsWith("#/talk")) location.hash = "#/talk";
+}
+
+async function getOptions(force = false) {
+  if (!store.options || force) store.options = await api("/api/options");
+  return store.options;
+}
+
+/* ================================================================ router */
+
+const routes = { home: viewHome, talk: viewTalk, report: viewReport, history: viewHistory, settings: viewSettings };
+
+async function route() {
+  if (unmount) { unmount(); unmount = null; }
+  const [, name = "home", arg] = location.hash.replace(/^#/, "").split("/");
+  $$("nav a").forEach((a) => a.classList.toggle("active", a.dataset.nav === (name === "report" ? "history" : name)));
+  view.scrollTop = 0;
+  try {
+    await (routes[name] || viewHome)(arg ? decodeURIComponent(arg) : undefined);
+  } catch (e) {
+    view.innerHTML = `<div class="page"><div class="banner bad">${esc(e.message)}</div></div>`;
+  }
+}
+
+function onMessage(fn) {
+  listeners.add(fn);
+  return () => listeners.delete(fn);
+}
+
+/* ================================================================ home */
+
+function sessionRow(s) {
+  const m = s.metrics || {};
+  const chips = s.analyzed
+    ? [
+        m.error_free_ratio_pct != null && `<span class="chip ${m.error_free_ratio_pct >= 70 ? "ok" : m.error_free_ratio_pct >= 40 ? "warn" : "bad"}">정확도 ${m.error_free_ratio_pct}%</span>`,
+        m.wpm != null && `<span class="chip">${m.wpm} WPM</span>`,
+        m.fillers_per_100 != null && `<span class="chip">필러 ${m.fillers_per_100}/100</span>`,
+      ].filter(Boolean).join("")
+    : `<span class="chip warn">분석 전</span>`;
+  return `<a class="card session-row" href="#/report/${esc(s.id)}">
+    <div><b>${esc(s.topic_label || s.topic)}</b>
+      <div class="meta">${fmtDate(s.started_at)} · ${LEVEL_TXT[s.level] || esc(s.level)} · ${fmtTime(s.duration_s)}${s.input && s.input !== "microphone" ? " · 테스트 입력" : ""}</div></div>
+    <div class="chips">${chips}</div>
+    ${s.overall ? `<div class="overall">${esc(s.overall)}</div>` : ""}
+  </a>`;
+}
+
+async function viewHome() {
+  const [opts, sessions] = await Promise.all([getOptions(), api("/api/sessions")]);
+  store.level = store.level || opts.settings.level || "intermediate";
+  const topicCard = (t) => `<button class="topic ${store.topic === t.id ? "on" : ""}" data-id="${t.id}"><b>${esc(t.label)}</b><span>${esc(t.desc)}</span></button>`;
+  view.innerHTML = `<div class="page">
+    <div class="page-head"><div>
+      <h1>오늘은 어떤 이야기를 해볼까요?</h1>
+      <p>주제를 고르고 시작하면 AI가 먼저 말을 걸어요. 대화 중에는 평가하지 않고, 끝나면 피드백을 정리해 드려요.</p>
+    </div></div>
+    <div id="banner"></div>
+    <div class="grid topics">
+      ${opts.topics.map(topicCard).join("")}
+      <div class="topic custom ${store.topic === "custom" ? "on" : ""}" data-id="custom">
+        <b>직접 입력</b><span>원하는 주제나 상황</span>
+        <input type="text" id="custom" placeholder="예: talking about my favorite food" value="${esc(store.custom)}">
+      </div>
+    </div>
+    <div class="section card start-bar">
+      <div class="opts"><span class="muted">난이도</span>
+        <div class="seg" id="level">${LEVELS.map(([k, v]) => `<button data-v="${k}" class="${store.level === k ? "on" : ""}">${v}</button>`).join("")}</div>
+      </div>
+      <div class="row"><span class="muted small">헤드셋을 쓰세요</span><button class="btn primary big" id="start">대화 시작</button></div>
+    </div>
+    <div class="section">
+      <div class="row" style="justify-content:space-between;margin-bottom:12px"><h2>최근 대화</h2>${sessions.length ? '<a href="#/history" class="muted small">전체 보기</a>' : ""}</div>
+      <div class="grid sessions">${sessions.slice(0, 4).map(sessionRow).join("") || '<div class="card empty">아직 대화 기록이 없어요.</div>'}</div>
+    </div>
+  </div>`;
+
+  $$(".topic").forEach((el) => el.addEventListener("click", () => {
+    store.topic = el.dataset.id;
+    $$(".topic").forEach((x) => x.classList.toggle("on", x === el));
+    if (store.topic === "custom") $("#custom").focus();
+  }));
+  $("#custom").addEventListener("input", (e) => { store.custom = e.target.value; });
+  $$("#level button").forEach((b) => b.addEventListener("click", () => {
+    store.level = b.dataset.v;
+    $$("#level button").forEach((x) => x.classList.toggle("on", x === b));
+  }));
+
+  const refresh = () => {
+    const s = store.status.status;
+    $("#start").disabled = s !== "ready";
+    const banner = $("#banner");
+    if (s === "loading") banner.innerHTML = `<div class="banner">준비 중이에요: ${esc(store.status.message)}</div>`;
+    else if (s === "error") banner.innerHTML = `<div class="banner bad">${esc(store.status.message)}</div>`;
+    else if (s === "analyzing") banner.innerHTML = `<div class="banner">이전 대화의 피드백을 만드는 중이에요.</div>`;
+    else banner.innerHTML = "";
+  };
+  refresh();
+  const off = onMessage((m) => { if (m.type === "status") refresh(); });
+  unmount = off;
+
+  $("#start").addEventListener("click", async () => {
+    let topic, label;
+    if (store.topic === "custom") {
+      topic = store.custom.trim();
+      label = topic;
+      if (!topic) { toast("주제를 입력해 주세요"); $("#custom").focus(); return; }
+    } else {
+      const t = opts.topics.find((x) => x.id === store.topic);
+      topic = t.prompt; label = t.label;
+    }
+    $("#start").disabled = true;
+    try {
+      await api("/api/settings", { method: "PUT", body: { level: store.level } });
+      await api("/api/session/start", { method: "POST", body: { topic, label, level: store.level } });
+      location.hash = "#/talk";
+    } catch (e) {
+      toast(e.message);
+      refresh();
+    }
+  });
+}
+
+/* ================================================================ talk */
+
+const STATE_TXT = {
+  starting: ["준비 중이에요", "AI가 곧 말을 걸어요"],
+  listening: ["듣고 있어요", "편하게 말해 보세요"],
+  user_speaking: ["듣고 있어요", ""],
+  endpointing: ["듣고 있어요", "천천히 이어서 말해도 돼요"],
+  responding: ["생각 중", ""],
+  ai_speaking: ["AI가 말하는 중", "언제든 끼어들어도 돼요"],
+  ducking: ["AI가 말하는 중", "듣고 있어요…"],
+};
+
+async function viewTalk() {
+  const st = store.status.status;
+  if (st !== "talking" && st !== "analyzing") { location.hash = "#/home"; return; }
+
+  view.innerHTML = `<div class="talk">
+    <section class="talk-main">
+      <div class="talk-top">
+        <div><div class="title" id="talk-title">대화</div><div class="timer" id="timer">00:00</div></div>
+      </div>
+      <div class="stage" id="stage">
+        <div class="orb-wrap" id="orb" data-s="starting"><div class="orb-ring"></div><div class="orb"></div></div>
+        <div class="state-label" id="state-label"></div>
+        <div class="state-sub" id="state-sub"></div>
+      </div>
+      <div class="talk-bottom"><button class="btn big" id="end">대화 끝내기</button></div>
+      <div class="hint-line">끝내면 녹음을 다시 들으며 문법·표현·유창성 피드백을 만들어요.</div>
+    </section>
+    <aside class="captions">
+      <div class="captions-head"><h3>대화 내용</h3>
+        <div class="toggles">
+          <label><input type="checkbox" id="show-ai" ${prefs.showAi ? "checked" : ""}>AI 자막</label>
+          <label><input type="checkbox" id="show-me" ${prefs.showMe ? "checked" : ""}>내 말</label>
+        </div>
+      </div>
+      <div class="feed" id="feed"></div>
+    </aside>
+  </div>`;
+
+  const feed = $("#feed");
+  const orb = $("#orb");
+  const orbBall = $(".orb", orb);
+  let state = "starting";
+  let startedAt = null;
+  let aiBubble = null;
+  let lastMe = null;
+  const chunks = new Map();
+  let timer = null;
+
+  const setState = (s) => {
+    state = s;
+    orb.dataset.s = s;
+    const [label, sub] = STATE_TXT[s] || [s, ""];
+    $("#state-label").textContent = label;
+    $("#state-sub").textContent = sub;
+    if (!["listening", "user_speaking", "endpointing"].includes(s)) orbBall.style.transform = "";
+  };
+  setState("starting");
+  $("#talk-title").textContent = store.status.topic_label || "대화";
+
+  const scroll = () => { feed.scrollTop = feed.scrollHeight; };
+  const applyVisibility = () => {
+    $$(".bubble.ai", feed).forEach((b) => b.classList.toggle("hidden-text", !prefs.showAi));
+    $$(".bubble.me", feed).forEach((b) => b.classList.toggle("hidden-text", !prefs.showMe));
+  };
+  const bubble = (who, text = "", tag = "") => {
+    const el = document.createElement("div");
+    el.className = `bubble ${who}`;
+    el.innerHTML = `<span class="txt">${esc(text)}</span>${tag ? `<span class="tag">${esc(tag)}</span>` : ""}`;
+    feed.appendChild(el);
+    applyVisibility();
+    scroll();
+    return el;
+  };
+  const note = (text) => {
+    const el = document.createElement("div");
+    el.className = "note";
+    el.textContent = text;
+    feed.appendChild(el);
+    scroll();
+  };
+
+  $("#show-ai").addEventListener("change", (e) => { prefs.showAi = e.target.checked; savePrefs(); applyVisibility(); });
+  $("#show-me").addEventListener("change", (e) => { prefs.showMe = e.target.checked; savePrefs(); applyVisibility(); });
+
+  const startTimer = () => {
+    startedAt = Date.now();
+    timer = setInterval(() => { $("#timer").textContent = fmtTime((Date.now() - startedAt) / 1000); }, 500);
+  };
+
+  const showAnalyzing = () => {
+    clearInterval(timer);
+    $("#end").remove();
+    $(".hint-line").remove();
+    $("#stage").outerHTML = `<div class="analyzing" id="analyzing">
+      <div class="spinner"></div><h2>피드백을 만드는 중이에요</h2>
+      <p class="muted">녹음을 다시 듣고 문법, 표현, 유창성을 분석하고 있어요. 보통 1~3분 걸려요.</p>
+      <ul class="steps" id="steps"></ul></div>`;
+  };
+
+  const handle = (m) => {
+    if (m.type === "level") {
+      if (["listening", "user_speaking", "endpointing"].includes(state)) orbBall.style.transform = `scale(${1 + m.v * 0.45})`;
+      return;
+    }
+    if (m.type === "status") {
+      if (m.status === "analyzing" && !$("#analyzing")) showAnalyzing();
+      if (m.status === "ready" && !$("#analyzing")) location.hash = "#/home";
+      return;
+    }
+    if (m.type === "analysis") {
+      const steps = $("#steps");
+      if (!steps) return;
+      $$("li", steps).forEach((li) => li.classList.remove("last"));
+      steps.insertAdjacentHTML("beforeend", `<li class="last">${esc(m.message)}</li>`);
+      return;
+    }
+    if (m.type === "analysis_done") { location.hash = `#/report/${m.session}`; return; }
+    if (m.type === "analysis_failed") {
+      const a = $("#analyzing");
+      if (a) a.innerHTML = `<h2>피드백을 만들지 못했어요</h2><p class="muted">${esc(m.message)}</p>
+        <a class="btn" href="#/report/${esc(m.session)}">대화 기록 보기</a>`;
+      return;
+    }
+    if (m.type === "session_failed") {
+      clearInterval(timer);
+      $("#stage").innerHTML = `<div class="banner bad">대화를 진행할 수 없어요: ${esc(m.message)}</div><a class="btn" href="#/home">처음으로</a>`;
+      return;
+    }
+    if (m.type !== "engine") return;
+    const ev = m.ev;
+    if (!startedAt && ev.type !== "session_end") startTimer();  // session_start may precede this view
+    switch (ev.type) {
+      case "state": setState(ev.state); break;
+      case "user_turn_end": lastMe = bubble("me", ev.text); aiBubble = null; break;
+      case "user_continued": if (lastMe) { lastMe.remove(); lastMe = null; } break;
+      case "ai_chunk": chunks.set(ev.chunk, ev.text); break;
+      case "ai_speech_start": {
+        const tag = ev.kind === "user" ? `응답 ${(ev.voice_to_voice_ms / 1000).toFixed(1)}초` : "";
+        aiBubble = bubble("ai", "", tag);
+        break;
+      }
+      case "ai_chunk_playing": {
+        if (!aiBubble) aiBubble = bubble("ai");
+        const txt = $(".txt", aiBubble);
+        txt.textContent = (txt.textContent + " " + (chunks.get(ev.chunk) || "")).trim();
+        scroll();
+        break;
+      }
+      case "barge_in":
+        if (aiBubble) { $(".txt", aiBubble).textContent = ev.heard; aiBubble.classList.add("cut"); }
+        aiBubble = null;
+        break;
+      case "backchannel": if (ev.text) note(`맞장구 "${ev.text}"`); break;
+      case "ai_speech_end": aiBubble = null; break;
+      case "error": note(`오류: ${ev.message}`); break;
+    }
+  };
+
+  const off = onMessage(handle);
+  unmount = () => { off(); clearInterval(timer); };
+
+  $("#end").addEventListener("click", async (e) => {
+    e.target.disabled = true;
+    e.target.textContent = "마무리하는 중…";
+    try { await api("/api/session/stop", { method: "POST" }); } catch (err) { toast(err.message); }
+  });
+
+  if (store.status.status === "analyzing") showAnalyzing();
+  else if (store.status.message === "") setState("listening");
+}
+
+/* ================================================================ report */
+
+const ERROR_TYPES = {
+  verb_tense: "시제", verb_form: "동사 형태", subject_verb_agreement: "주어-동사 수일치", article: "관사",
+  preposition: "전치사", plural: "단수/복수", word_order: "어순", word_choice: "단어 선택", collocation: "어울리는 표현",
+  missing_word: "빠진 단어", extra_word: "불필요한 단어", pronoun: "대명사", question_form: "의문문 형태",
+  negation: "부정문", comparative: "비교급", other: "기타",
+};
+
+const METRICS = [
+  { k: "error_free_ratio_pct", src: "accuracy", label: "오류 없는 문장", unit: "%", better: "up", desc: "문법 오류가 없었던 발화 비율" },
+  { k: "errors_per_100_words", src: "accuracy", label: "100단어당 오류", unit: "개", better: "down", desc: "낮을수록 좋아요" },
+  { k: "wpm", src: "fluency", label: "말 속도", unit: "WPM", better: "up", desc: "분당 단어 수 (쉼 포함)" },
+  { k: "mean_length_of_run", src: "fluency", label: "한 번에 이어 말한 단어", unit: "단어", better: "up", desc: "쉬지 않고 이어 말한 평균" },
+  { k: "fillers_per_100", src: "fluency", label: "필러", unit: "/100단어", better: "down", desc: "um, uh 같은 말" },
+  { k: "long_pauses", src: "fluency", label: "1초 넘게 멈춤", unit: "회", better: "down", desc: "말이 막혀 길게 멈춘 횟수" },
+  { k: "mattr", src: "fluency", label: "어휘 다양도", unit: "", better: "up", desc: "0~1, 높을수록 다양한 단어" },
+  { k: "response_latency_median_s", src: "fluency", label: "대답 시작까지", unit: "초", better: "down", desc: "AI 말이 끝난 뒤 말을 시작하기까지" },
+];
+
+function findSpan(text, span, from = 0) {
+  const lower = text.toLowerCase();
+  const s = span.toLowerCase();
+  const isWord = (c) => /[\w']/.test(c || "");
+  let i = lower.indexOf(s, from);
+  while (i !== -1) {
+    const okL = !isWord(s[0]) || !isWord(lower[i - 1]);
+    const okR = !isWord(s[s.length - 1]) || !isWord(lower[i + s.length]);
+    if (okL && okR) return i;
+    i = lower.indexOf(s, i + 1);
+  }
+  return lower.indexOf(s, from);
+}
+
+function markErrors(text, errors) {
+  const ranges = [];
+  for (const e of errors) {
+    const i = findSpan(text, e.span);
+    if (i === -1) continue;
+    const r = { start: i, end: i + e.span.length, e };
+    if (!ranges.some((x) => r.start < x.end && r.end > x.start)) ranges.push(r);
+  }
+  ranges.sort((a, b) => a.start - b.start);
+  let out = "", pos = 0;
+  for (const r of ranges) {
+    out += esc(text.slice(pos, r.start)) + `<del>${esc(text.slice(r.start, r.end))}</del><ins>${esc(r.e.correction)}</ins>`;
+    pos = r.end;
+  }
+  return out + esc(text.slice(pos));
+}
+
+function makePlayer(id) {
+  const audio = new Audio(`/api/sessions/${encodeURIComponent(id)}/audio`);
+  audio.preload = "auto";
+  let stopAt = null, active = null;
+  const reset = () => { if (active) active.classList.remove("on"); active = null; stopAt = null; };
+  audio.addEventListener("timeupdate", () => { if (stopAt != null && audio.currentTime >= stopAt) { audio.pause(); reset(); } });
+  audio.addEventListener("ended", reset);
+  return {
+    play(btn, start, end) {
+      if (active === btn) { audio.pause(); reset(); return; }
+      reset();
+      active = btn;
+      btn.classList.add("on");
+      stopAt = end;
+      audio.currentTime = Math.max(0, start);
+      audio.play().catch(() => reset());
+    },
+    stop() { audio.pause(); reset(); },
+  };
+}
+
+const playBtn = (start, end) => `<button class="play" data-start="${start}" data-end="${end}" title="녹음 듣기">${ICON_PLAY}</button>`;
+
+function metricCard(def, a) {
+  const v = a[def.src]?.[def.k];
+  const prev = a.previous?.[def.src]?.[def.k];
+  let delta = "";
+  if (v != null && prev != null) {
+    const d = Math.round((v - prev) * 100) / 100;
+    if (d === 0) delta = `<div class="delta same">지난번과 같음</div>`;
+    else {
+      const good = (d > 0) === (def.better === "up");
+      delta = `<div class="delta ${good ? "up" : "down"}">${d > 0 ? "▲" : "▼"} ${Math.abs(d)} (지난번 ${prev})</div>`;
+    }
+  }
+  return `<div class="card metric"><div class="label">${def.label}</div>
+    <div class="value">${v == null ? "-" : v}${v != null && def.unit ? `<small>${def.unit}</small>` : ""}</div>
+    ${delta || `<div class="desc">${def.desc}</div>`}</div>`;
+}
+
+async function viewReport(id) {
+  const data = await api(`/api/sessions/${encodeURIComponent(id)}`);
+  const meta = data.meta || {};
+  const a = data.analysis;
+  const turns = data.transcript?.turns || [];
+  const player = makePlayer(id);
+  const title = meta.topic_label || meta.topic || "대화";
+  const head = `<div class="page-head"><div>
+      <h1>${esc(title)}</h1>
+      <p>${fmtDate(meta.started_at)} · ${LEVEL_TXT[meta.level] || esc(meta.level || "")} · ${fmtTime(meta.duration_s)}${a ? ` · 내 발화 ${a.accuracy.utterances}개, ${a.fluency.words}단어` : ""}</p>
+    </div>
+    <div class="row"><button class="btn" id="reanalyze">다시 분석</button><button class="btn danger" id="delete">삭제</button></div>
+  </div>`;
+
+  const utterText = Object.fromEntries((a?.utterances || []).map((u) => [u.id, u.text]));
+  const transcriptHtml = turns.map((t) => t.role === "user"
+    ? `<div class="t-row me"><span class="who">나</span><span>${esc(utterText[t.id] || t.text)}</span>${playBtn(t.audio_start, t.audio_end + 0.3)}</div>`
+    : `<div class="t-row"><span class="who">AI</span><span>${esc(t.text)}${t.interrupted ? '<span class="cut">(끼어듦)</span>' : ""}</span><span></span></div>`).join("")
+    || '<div class="empty">대화 내용이 없어요.</div>';
+
+  if (!a) {
+    view.innerHTML = `<div class="page">${head}
+      <div class="card"><h2>아직 피드백이 없어요</h2><p class="muted">‘다시 분석’을 누르면 이 대화의 피드백을 만들어요.</p></div>
+      <div class="section"><h2>전체 대화</h2><div class="card transcript">${transcriptHtml}</div></div></div>`;
+  } else {
+    const f = a.fluency, s = a.summary || {};
+    const withErr = a.grammar.filter((g) => g.errors.length);
+    const natural = a.grammar.filter((g) => g.natural_alternative);
+    const pauses = f.long_pause_list || [];
+    const corrections = a.grammar.flatMap((g) => g.self_corrections || []);
+    const practice = a.grammar.filter((g) => g.errors.length || g.natural_alternative).slice(0, 5);
+
+    const failed = a.grammar.filter((g) => g.failed);
+    const failedHtml = failed.length
+      ? `<div class="banner bad">발화 ${failed.length}개는 분석하지 못했어요 (LLM 응답 오류). ‘다시 분석’으로 다시 시도할 수 있어요.</div>` : "";
+    const grammarHtml = failedHtml + (withErr.length ? withErr.map((g) => `<div class="card err-card">
+        <div class="head">${playBtn(g.start - 0.2, g.end + 0.3)}<span class="ts">${fmtTime(g.start)}</span>
+          ${[...new Set(g.errors.map((e) => e.type))].map((t) => `<span class="chip accent">${ERROR_TYPES[t] || esc(t)}</span>`).join("")}</div>
+        <div class="sentence">${markErrors(g.original, g.errors)}</div>
+        <ul class="err-list">${g.errors.map((e) => `<li>
+          <div><code>${esc(e.span)}</code> → <code>${esc(e.correction)}</code>
+            <span class="chip ${e.severity === "major" ? "bad" : ""}">${e.severity === "major" ? "중요" : "가벼움"}</span>
+            ${e.uncertain ? '<span class="chip warn">음성 인식 불확실 · 녹음으로 확인</span>' : ""}</div>
+          ${e.explanation_ko ? `<div class="muted">${esc(e.explanation_ko)}</div>` : ""}</li>`).join("")}</ul>
+        <div class="fixed">고친 문장: <b>${esc(g.corrected)}</b></div></div>`).join("")
+      : failed.length ? "" : '<div class="card empty">발견된 문법 오류가 없어요.</div>');
+
+    const pauseHtml = pauses.length ? pauses.map((p) => `<div class="card list-item">${playBtn(p.t - 2.5, p.t + p.duration + 2)}
+        <div class="body"><div>…${esc(p.before)}<span class="pause-mark">⏸ ${p.duration}초</span>${esc(p.after)}…</div>
+        <div class="small muted">${fmtTime(p.t)} · ${p.kind === "mid_clause" ? "문장 중간에서 막힘" : "문장 사이 쉼"}</div></div></div>`).join("")
+      : '<div class="card empty">1초 넘게 막힌 곳이 없어요.</div>';
+
+    const naturalHtml = natural.length ? natural.map((g) => `<div class="card list-item">${playBtn(g.start - 0.2, g.end + 0.3)}
+        <div class="body"><div class="muted">${esc(g.corrected)}</div><div class="natural">→ ${esc(g.natural_alternative)}</div></div></div>`).join("")
+      : '<div class="card empty">이미 자연스럽게 말했어요.</div>';
+
+    const fillers = Object.entries(f.filler_breakdown || {});
+    const stumbleHtml = `<div class="card"><div class="grid" style="gap:16px">
+        <div><h3>필러</h3><p class="muted small">um, uh처럼 생각할 시간을 버는 말이에요. 100단어당 ${f.fillers_per_100 ?? 0}회.</p>
+          <div class="row" style="flex-wrap:wrap">${fillers.map(([k, v]) => `<span class="chip">${esc(k)} ${v}회</span>`).join("") || '<span class="muted">없음</span>'}</div></div>
+        <div><h3>반복</h3><div class="row" style="flex-wrap:wrap">${(f.repetition_list || []).map((r) => `<span class="chip">"${esc(r.text)}"</span>`).join("") || '<span class="muted">없음</span>'}</div></div>
+        <div><h3>말하다 고친 부분</h3><p class="muted small">스스로 알아채고 고친 건 좋은 신호예요.</p>
+          <div class="row" style="flex-wrap:wrap">${corrections.map((c) => `<span class="chip ok">"${esc(c)}"</span>`).join("") || '<span class="muted">없음</span>'}</div></div>
+      </div></div>`;
+
+    const tabs = [
+      ["grammar", `문법 오류 ${withErr.reduce((n, g) => n + g.errors.length, 0)}`, grammarHtml],
+      ["pauses", `막힌 지점 ${pauses.length}`, pauseHtml],
+      ["natural", `더 자연스러운 표현 ${natural.length}`, naturalHtml],
+      ["stumble", "버벅인 부분", stumbleHtml],
+      ["transcript", "전체 대화", `<div class="card transcript">${transcriptHtml}</div>`],
+    ];
+
+    view.innerHTML = `<div class="page">${head}
+      ${s.overall_ko ? `<div class="card summary">${esc(s.overall_ko)}</div>` : ""}
+      <div class="section grid metrics">${METRICS.map((d) => metricCard(d, a)).join("")}</div>
+      ${s.fluency_comment_ko ? `<p class="muted" style="margin:14px 2px 0">${esc(s.fluency_comment_ko)}</p>` : ""}
+      ${(s.priorities_ko || []).length ? `<div class="section"><h2>가장 먼저 고칠 것</h2><div class="card"><ol class="priorities">${s.priorities_ko.slice(0, 3).map((p) => `<li><span>${esc(p)}</span></li>`).join("")}</ol></div></div>` : ""}
+      <div class="section">
+        <div class="tabs">${tabs.map(([k, label], i) => `<button data-tab="${k}" class="${i === 0 ? "on" : ""}">${label}</button>`).join("")}</div>
+        <div id="tab-body" class="grid">${tabs[0][2]}</div>
+      </div>
+      <div class="section cols">
+        <div><h2 style="margin-bottom:12px">잘한 점</h2><div class="card"><ul style="margin:0;padding-left:18px">${(s.strengths_ko || []).map((x) => `<li>${esc(x)}</li>`).join("") || "<li class='muted'>-</li>"}</ul></div></div>
+        <div><h2 style="margin-bottom:12px">다시 말해보기</h2><div class="card"><p class="muted small" style="margin-top:0">소리 내어 따라 말해 보세요.</p><ul style="margin:0;padding-left:18px">${practice.map((g) => `<li>${esc(g.natural_alternative || g.corrected)}</li>`).join("") || "<li class='muted'>-</li>"}</ul></div></div>
+      </div>
+    </div>`;
+
+    $$(".tabs button").forEach((b) => b.addEventListener("click", () => {
+      player.stop();
+      $$(".tabs button").forEach((x) => x.classList.toggle("on", x === b));
+      $("#tab-body").innerHTML = tabs.find(([k]) => k === b.dataset.tab)[2];
+    }));
+  }
+
+  view.addEventListener("click", onPlay);
+  function onPlay(e) {
+    const btn = e.target.closest(".play");
+    if (btn) player.play(btn, +btn.dataset.start, +btn.dataset.end);
+  }
+
+  const off = onMessage((m) => {
+    if (m.type === "analysis_done" && m.session === id) route();
+    if (m.type === "analysis" && m.session === id) toast(m.message);
+    if (m.type === "analysis_failed" && m.session === id) toast("분석 실패: " + m.message);
+  });
+  unmount = () => { off(); player.stop(); view.removeEventListener("click", onPlay); };
+
+  $("#reanalyze").addEventListener("click", async () => {
+    try { await api(`/api/sessions/${encodeURIComponent(id)}/analyze`, { method: "POST" }); toast("피드백을 다시 만드는 중이에요"); }
+    catch (e) { toast(e.message); }
+  });
+  $("#delete").addEventListener("click", async () => {
+    if (!confirm("이 대화와 녹음을 삭제할까요? 되돌릴 수 없어요.")) return;
+    try { await api(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }); toast("삭제했어요"); location.hash = "#/history"; }
+    catch (e) { toast(e.message); }
+  });
+}
+
+/* ================================================================ history */
+
+function lineChart(points, fmt = (v) => v) {
+  const W = 300, H = 100, P = 8;
+  const vals = points.map((p) => p.v);
+  let min = Math.min(...vals), max = Math.max(...vals);
+  if (min === max) { min -= 1; max += 1; }
+  const x = (i) => P + (i * (W - 2 * P)) / Math.max(1, points.length - 1);
+  const y = (v) => H - P - ((v - min) / (max - min)) * (H - 2 * P);
+  const line = points.map((p, i) => `${x(i).toFixed(1)},${y(p.v).toFixed(1)}`).join(" ");
+  const area = `M${x(0)},${H - P} L${line.split(" ").join(" L")} L${x(points.length - 1)},${H - P} Z`;
+  return `<svg viewBox="0 0 ${W} ${H + 16}" preserveAspectRatio="none">
+    <path class="area" d="${area}"/><polyline class="line" points="${line}"/>
+    ${points.map((p, i) => `<circle class="pt" cx="${x(i)}" cy="${y(p.v)}" r="3.5"><title>${esc(p.label)}: ${fmt(p.v)}</title></circle>`).join("")}
+    <text class="axis" x="${P}" y="${H + 14}">${esc(points[0].label)}</text>
+    <text class="axis" x="${W - P}" y="${H + 14}" text-anchor="end">${esc(points[points.length - 1].label)}</text>
+  </svg>`;
+}
+
+async function viewHistory() {
+  const sessions = await api("/api/sessions");
+  const analyzed = sessions.filter((s) => s.analyzed).reverse();
+  const charts = [
+    ["error_free_ratio_pct", "오류 없는 문장", "%", "높을수록 좋아요"],
+    ["wpm", "말 속도", " WPM", "높을수록 막힘 없이 말해요"],
+    ["mean_length_of_run", "한 번에 이어 말한 단어", "단어", "높을수록 좋아요"],
+    ["fillers_per_100", "필러 (100단어당)", "회", "낮을수록 좋아요"],
+  ];
+  const chartHtml = analyzed.length >= 2
+    ? `<div class="grid charts">${charts.map(([k, label, unit, hint]) => {
+        const pts = analyzed.filter((s) => s.metrics?.[k] != null).map((s) => ({ v: s.metrics[k], label: fmtDate(s.started_at) }));
+        if (pts.length < 2) return "";
+        return `<div class="card chart"><div class="top"><h3>${label}</h3><span class="now">${pts[pts.length - 1].v}<small class="muted">${unit}</small></span></div>
+          <div class="muted small">${hint}</div>${lineChart(pts, (v) => v + unit)}</div>`;
+      }).join("")}</div>`
+    : `<div class="card empty">피드백을 받은 대화가 2번 이상 쌓이면 변화 그래프가 보여요.</div>`;
+  view.innerHTML = `<div class="page">
+    <div class="page-head"><div><h1>기록</h1><p>대화할수록 어떻게 달라지는지 볼 수 있어요.</p></div></div>
+    ${chartHtml}
+    <div class="section"><h2 style="margin-bottom:12px">모든 대화 (${sessions.length})</h2>
+      <div class="grid sessions">${sessions.map(sessionRow).join("") || '<div class="card empty">아직 대화 기록이 없어요.</div>'}</div></div>
+  </div>`;
+}
+
+/* ================================================================ settings */
+
+async function viewSettings() {
+  const opts = await getOptions(true);
+  const s = opts.settings;
+  const dev = opts.devices;
+  const devSelect = (id, list, cur, def) => `<select id="${id}">
+      <option value="">시스템 기본 장치${def != null && def >= 0 ? "" : ""}</option>
+      ${list.map((d) => `<option value="${d.id}" ${String(cur) === String(d.id) ? "selected" : ""}>${esc(d.name)}</option>`).join("")}
+    </select>`;
+  view.innerHTML = `<div class="page">
+    <div class="page-head"><div><h1>설정</h1><p>대화 중에는 바꿀 수 없어요.</p></div></div>
+    <div class="card">
+      <div class="field"><label>마이크<span class="hint">헤드셋 마이크를 고르세요</span></label>${devSelect("input_device", dev.inputs, s.input_device, dev.default_input)}</div>
+      <div class="field"><label>스피커<span class="hint">헤드셋을 쓰면 AI 목소리가 마이크로 다시 들어가지 않아요</span></label>${devSelect("output_device", dev.outputs, s.output_device, dev.default_output)}</div>
+      <div class="field"><label>AI 목소리</label>
+        <div class="row"><select id="voice">${opts.voices.map((v) => `<option value="${v.id}" ${v.id === s.voice ? "selected" : ""}>${esc(v.label)}</option>`).join("")}</select>
+        <button class="btn" id="preview">미리 듣기</button></div></div>
+      <div class="field"><label>AI 말 속도<span class="hint">난이도별 속도에 곱해져요</span></label>
+        <div class="row"><input type="range" id="tts_speed" min="0.8" max="1.2" step="0.05" value="${s.tts_speed}"><span id="tts_speed_v" class="chip">${s.tts_speed}×</span></div></div>
+      <div class="field"><label>기다려 주는 시간<span class="hint">길게 할수록 말하다 멈춰도 AI가 더 오래 기다려요</span></label>
+        <div class="row"><input type="range" id="patience_scale" min="0.7" max="2" step="0.1" value="${s.patience_scale}"><span id="patience_scale_v" class="chip">${s.patience_scale}×</span></div></div>
+      <div class="field"><label>말이 막혔을 때 도움<span class="hint">한동안 말이 없으면 AI가 더 쉬운 질문으로 바꿔 줘요</span></label>
+        <select id="help_after_s">${[[0, "끄기"], [6, "6초 후"], [8, "8초 후"], [12, "12초 후"]].map(([v, l]) => `<option value="${v}" ${Number(s.help_after_s) === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>
+    </div>
+    <div class="section row" style="justify-content:flex-end"><button class="btn primary" id="save">저장</button></div>
+    <p class="muted small">대화 모델: ${esc(opts.model)}${opts.test_mode ? " · 테스트 입력 모드" : ""}</p>
+  </div>`;
+
+  for (const k of ["tts_speed", "patience_scale"]) {
+    $(`#${k}`).addEventListener("input", (e) => { $(`#${k}_v`).textContent = `${e.target.value}×`; });
+  }
+  $("#preview").addEventListener("click", async (e) => {
+    e.target.disabled = true;
+    try {
+      const res = await api("/api/tts/preview", { method: "POST", body: { voice: $("#voice").value, speed: +$("#tts_speed").value } });
+      const url = URL.createObjectURL(await res.blob());
+      const audio = new Audio(url);
+      audio.addEventListener("ended", () => URL.revokeObjectURL(url));
+      await audio.play();
+    } catch (err) { toast(err.message); }
+    e.target.disabled = false;
+  });
+  $("#save").addEventListener("click", async () => {
+    const dev = (id) => ($(`#${id}`).value === "" ? null : Number($(`#${id}`).value));
+    try {
+      await api("/api/settings", { method: "PUT", body: {
+        input_device: dev("input_device"), output_device: dev("output_device"), voice: $("#voice").value,
+        tts_speed: +$("#tts_speed").value, patience_scale: +$("#patience_scale").value, help_after_s: +$("#help_after_s").value,
+      } });
+      await getOptions(true);
+      toast("저장했어요");
+    } catch (e) { toast(e.message); }
+  });
+}
+
+/* ================================================================ start */
+
+window.addEventListener("hashchange", route);
+connect();
+api("/api/status").then(setStatus).catch(() => {}).finally(route);

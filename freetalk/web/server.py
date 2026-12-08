@@ -1,0 +1,422 @@
+"""Local web UI backend: REST API + WebSocket event stream on top of the conversation engine."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import re
+import shutil
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+import soundfile as sf
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from ..analysis.run import analyze_session
+from ..config import Config
+from ..llm import LLMClient, ManagedServer
+from ..session import Models, run_session, warm_llm
+
+STATIC = Path(__file__).parent / "static"
+SESSION_ID = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{6}$")
+
+TOPICS = [
+    {"id": "free", "label": "자유 대화", "desc": "오늘 하루, 관심사 등 편하게",
+     "prompt": "free talk about the learner's day, plans and interests"},
+    {"id": "weekend", "label": "주말 이야기", "desc": "지난 주말과 이번 주말 계획",
+     "prompt": "what the learner did last weekend and their plans for the next one"},
+    {"id": "hobby", "label": "취미", "desc": "좋아하는 것, 요즘 빠진 것",
+     "prompt": "the learner's hobbies and what they enjoy doing in their free time"},
+    {"id": "work", "label": "일·학교", "desc": "하는 일, 공부, 동료",
+     "prompt": "the learner's job or school life, daily routine and people they work or study with"},
+    {"id": "movies", "label": "영화·드라마", "desc": "최근에 본 작품 이야기",
+     "prompt": "movies, TV shows and music the learner likes, and why"},
+    {"id": "cafe", "label": "카페 주문", "desc": "상황극: 바리스타와 손님",
+     "prompt": "Role-play. You are a friendly barista at a busy cafe; the learner is a customer ordering. "
+               "Stay in character, ask about size, milk, for here or to go, and payment."},
+    {"id": "travel", "label": "여행 중 길 묻기", "desc": "상황극: 현지인과 여행자",
+     "prompt": "Role-play. The learner is a tourist in your city asking you, a local, for directions and "
+               "recommendations. Stay in character."},
+    {"id": "interview", "label": "영어 면접", "desc": "상황극: 면접관과 지원자",
+     "prompt": "Role-play. You are a friendly interviewer for an office job. Ask typical interview questions "
+               "one at a time and follow up on the learner's answers. Stay in character."},
+]
+
+VOICES = [
+    {"id": "af_heart", "label": "Heart (여성, 미국)"},
+    {"id": "af_bella", "label": "Bella (여성, 미국)"},
+    {"id": "af_nicole", "label": "Nicole (여성, 미국)"},
+    {"id": "af_sarah", "label": "Sarah (여성, 미국)"},
+    {"id": "am_michael", "label": "Michael (남성, 미국)"},
+    {"id": "am_adam", "label": "Adam (남성, 미국)"},
+    {"id": "am_fenrir", "label": "Fenrir (남성, 미국)"},
+    {"id": "am_puck", "label": "Puck (남성, 미국)"},
+]
+
+# settings key -> (config section, attribute)
+SETTINGS = {
+    "level": ("session", "level"),
+    "voice": ("tts", "voice"),
+    "tts_speed": ("tts", "speed"),
+    "patience_scale": ("session", "patience_scale"),
+    "help_after_s": ("turn", "help_after_s"),
+    "input_device": ("audio", "input_device"),
+    "output_device": ("audio", "output_device"),
+}
+
+
+class Hub:
+    """Fan-out of JSON messages to every connected WebSocket. publish() is safe from any thread."""
+
+    def __init__(self) -> None:
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.queues: set[asyncio.Queue] = set()
+
+    def publish(self, msg: dict[str, Any]) -> None:
+        loop = self.loop
+        if loop is None:
+            return
+
+        def put() -> None:
+            for q in self.queues:
+                q.put_nowait(msg)
+
+        try:
+            same = asyncio.get_running_loop() is loop
+        except RuntimeError:
+            same = False
+        if same:
+            put()
+        else:
+            loop.call_soon_threadsafe(put)
+
+
+class FreeTalkApp:
+    def __init__(self, cfg: Config, test_input: Path | None = None):
+        self.cfg = cfg
+        self.test_input = test_input
+        self.hub = Hub()
+        self.status = "loading"
+        self.message = "시작하는 중"
+        self.current: str | None = None
+        self.models: Models | None = None
+        self.llm: LLMClient | None = None
+        self.server = ManagedServer(cfg.llm)
+        self.task: asyncio.Task | None = None
+        self.stop_event: asyncio.Event | None = None
+        self.sessions_dir = Path(cfg.session.data_dir) / "sessions"
+        self.settings_path = Path(cfg.session.data_dir) / "settings.json"
+        self._load_settings()
+
+    # ---------------------------------------------------------------- lifecycle
+
+    async def startup(self) -> None:
+        self.hub.loop = asyncio.get_running_loop()
+        self._init_task = asyncio.create_task(self._init())
+
+    async def _init(self) -> None:
+        try:
+            self.set_status("loading", "LLM 서버 준비 중")
+            await self.server.ensure()
+            self.llm = LLMClient(self.cfg.llm)
+            err = await self.llm.check()
+            if err:
+                raise RuntimeError(err)
+            self.models = await Models.load(self.cfg, progress=lambda m: self.set_status("loading", m))
+            self.set_status("loading", "LLM 준비 중")
+            await warm_llm(self.llm)
+            self.set_status("ready", "")
+        except Exception as e:  # noqa: BLE001
+            self.set_status("error", str(e))
+
+    async def shutdown(self) -> None:
+        if self.stop_event:
+            self.stop_event.set()
+        if self.task and not self.task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(self.task), 5)
+            except Exception:  # noqa: BLE001
+                self.task.cancel()
+        if self.llm:
+            await self.llm.aclose()
+        self.server.stop()
+        if self.models:
+            self.models.close()
+
+    def set_status(self, status: str, message: str = "") -> None:
+        self.status, self.message = status, message
+        self.hub.publish({"type": "status", **self.status_dict()})
+
+    def status_dict(self) -> dict[str, Any]:
+        return {"status": self.status, "message": self.message, "session": self.current,
+                "topic_label": self.cfg.session.topic_label}
+
+    # ---------------------------------------------------------------- settings
+
+    def settings(self) -> dict[str, Any]:
+        return {k: getattr(getattr(self.cfg, sec), attr) for k, (sec, attr) in SETTINGS.items()}
+
+    def apply_settings(self, values: dict[str, Any]) -> None:
+        for k, v in values.items():
+            if k in SETTINGS:
+                sec, attr = SETTINGS[k]
+                setattr(getattr(self.cfg, sec), attr, v)
+
+    def _load_settings(self) -> None:
+        if self.settings_path.exists():
+            try:
+                self.apply_settings(json.loads(self.settings_path.read_text(encoding="utf-8")))
+            except Exception:  # noqa: BLE001
+                pass
+
+    def save_settings(self, values: dict[str, Any]) -> dict[str, Any]:
+        self.apply_settings(values)
+        self.settings_path.parent.mkdir(parents=True, exist_ok=True)
+        self.settings_path.write_text(json.dumps(self.settings(), ensure_ascii=False, indent=2), encoding="utf-8")
+        return self.settings()
+
+    # ---------------------------------------------------------------- sessions
+
+    def start_session(self, topic: str, label: str, level: str) -> None:
+        if self.status != "ready":
+            raise HTTPException(409, "지금은 대화를 시작할 수 없습니다: " + (self.message or self.status))
+        self.cfg.session.topic = topic
+        self.cfg.session.topic_label = label
+        self.cfg.session.level = level
+        self.stop_event = asyncio.Event()
+        self.set_status("talking", "대화 준비 중")
+        self.task = asyncio.create_task(self._run_session(self.stop_event))
+
+    async def _run_session(self, stop: asyncio.Event) -> None:
+        assert self.models and self.llm
+        session_dir: Path | None = None
+
+        def forward(ev: dict[str, Any]) -> None:
+            if ev["type"] == "session_start":
+                self.current = ev["session"]
+                self.set_status("talking", "")
+            self.hub.publish({"type": "engine", "ev": ev})
+
+        try:
+            session_dir = await run_session(
+                self.cfg, self.models, self.llm, input_wav=self.test_input, play=self.test_input is None,
+                stop=stop, listeners=[forward],
+                on_level=lambda v: self.hub.publish({"type": "level", "v": round(v, 3)}))
+        except Exception as e:  # noqa: BLE001
+            self.hub.publish({"type": "session_failed", "message": repr(e)})
+            self.set_status("ready", "")
+            return
+        finally:
+            self.stop_event = None
+        await self._analyze(session_dir)
+
+    async def _analyze(self, session_dir: Path) -> None:
+        assert self.models
+        self.current = session_dir.name
+        self.set_status("analyzing", "피드백 만드는 중")
+        progress = lambda m: self.hub.publish({"type": "analysis", "session": session_dir.name, "message": m})  # noqa: E731
+        try:
+            await analyze_session(session_dir, self.cfg, progress=progress,
+                                  asr=self.models.asr, asr_executor=self.models.asr_ex)
+            self.hub.publish({"type": "analysis_done", "session": session_dir.name})
+        except Exception as e:  # noqa: BLE001
+            self.hub.publish({"type": "analysis_failed", "session": session_dir.name, "message": str(e)})
+        finally:
+            self.set_status("ready", "")
+
+    def stop_session(self) -> None:
+        if self.stop_event:
+            self.stop_event.set()
+
+    def reanalyze(self, sid: str) -> None:
+        if self.status != "ready":
+            raise HTTPException(409, "지금은 분석할 수 없습니다")
+        d = self.session_path(sid)
+        self.task = asyncio.create_task(self._analyze(d))
+
+    def session_path(self, sid: str) -> Path:
+        if not SESSION_ID.match(sid):
+            raise HTTPException(404, "세션을 찾을 수 없습니다")
+        d = self.sessions_dir / sid
+        if not (d / "meta.json").exists():
+            raise HTTPException(404, "세션을 찾을 수 없습니다")
+        return d
+
+    def list_sessions(self) -> list[dict[str, Any]]:
+        out = []
+        if not self.sessions_dir.exists():
+            return out
+        for d in sorted(self.sessions_dir.iterdir(), reverse=True):
+            if not (d.is_dir() and SESSION_ID.match(d.name) and (d / "meta.json").exists()):
+                continue
+            try:
+                meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                continue
+            item: dict[str, Any] = {
+                "id": d.name, "started_at": meta.get("started_at"), "topic": meta.get("topic"),
+                "topic_label": meta.get("topic_label") or meta.get("topic"), "level": meta.get("level"),
+                "duration_s": meta.get("duration_s"), "input": meta.get("input"), "analyzed": False,
+            }
+            a = d / "analysis.json"
+            if a.exists():
+                try:
+                    data = json.loads(a.read_text(encoding="utf-8"))
+                    f, acc = data["fluency"], data["accuracy"]
+                    item.update(analyzed=True, overall=(data.get("summary") or {}).get("overall_ko"), metrics={
+                        "error_free_ratio_pct": acc.get("error_free_ratio_pct"),
+                        "errors_per_100_words": acc.get("errors_per_100_words"),
+                        "wpm": f.get("wpm"), "mean_length_of_run": f.get("mean_length_of_run"),
+                        "fillers_per_100": f.get("fillers_per_100"), "long_pauses": f.get("long_pauses"),
+                        "mattr": f.get("mattr"), "words": f.get("words"), "utterances": acc.get("utterances"),
+                    })
+                except Exception:  # noqa: BLE001
+                    pass
+            out.append(item)
+        return out
+
+
+class StartBody(BaseModel):
+    topic: str
+    label: str = ""
+    level: str = "intermediate"
+
+
+class PreviewBody(BaseModel):
+    voice: str
+    speed: float = 1.0
+
+
+def list_devices() -> dict[str, Any]:
+    import sounddevice as sd
+
+    try:
+        api = sd.default.hostapi
+    except Exception:  # noqa: BLE001
+        api = 0
+    inputs, outputs = [], []
+    for i, d in enumerate(sd.query_devices()):
+        if d["hostapi"] != api:
+            continue
+        if d["max_input_channels"] > 0:
+            inputs.append({"id": i, "name": d["name"]})
+        if d["max_output_channels"] > 0:
+            outputs.append({"id": i, "name": d["name"]})
+    default_in, default_out = sd.default.device
+    return {"inputs": inputs, "outputs": outputs, "default_input": default_in, "default_output": default_out}
+
+
+def create_app(cfg: Config, test_input: Path | None = None) -> FastAPI:
+    ft = FreeTalkApp(cfg, test_input)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        await ft.startup()
+        yield
+        await ft.shutdown()
+
+    app = FastAPI(title="FreeTalk", lifespan=lifespan)
+    app.state.ft = ft
+
+    @app.get("/api/status")
+    def status() -> dict[str, Any]:
+        return ft.status_dict()
+
+    @app.get("/api/options")
+    def options() -> dict[str, Any]:
+        try:
+            devices = list_devices()
+        except Exception as e:  # noqa: BLE001
+            devices = {"inputs": [], "outputs": [], "error": str(e)}
+        return {"topics": TOPICS, "voices": VOICES, "settings": ft.settings(), "devices": devices,
+                "test_mode": test_input is not None, "model": cfg.llm.model}
+
+    @app.put("/api/settings")
+    async def put_settings(values: dict[str, Any]) -> dict[str, Any]:
+        if ft.status == "talking":
+            raise HTTPException(409, "대화 중에는 설정을 바꿀 수 없습니다")
+        return ft.save_settings(values)
+
+    @app.post("/api/session/start")
+    async def start(body: StartBody) -> dict[str, Any]:
+        ft.start_session(body.topic, body.label or body.topic, body.level)
+        return ft.status_dict()
+
+    @app.post("/api/session/stop")
+    async def stop() -> dict[str, Any]:
+        ft.stop_session()
+        return ft.status_dict()
+
+    @app.get("/api/sessions")
+    def sessions() -> list[dict[str, Any]]:
+        return ft.list_sessions()
+
+    @app.get("/api/sessions/{sid}")
+    def session(sid: str) -> dict[str, Any]:
+        d = ft.session_path(sid)
+        read = lambda name: json.loads((d / name).read_text(encoding="utf-8")) if (d / name).exists() else None  # noqa: E731
+        meta = read("meta.json") or {}
+        meta.pop("config", None)
+        return {"id": sid, "meta": meta, "transcript": read("transcript.json"), "analysis": read("analysis.json")}
+
+    @app.get("/api/sessions/{sid}/audio")
+    def audio(sid: str) -> FileResponse:
+        return FileResponse(ft.session_path(sid) / "user.wav", media_type="audio/wav")
+
+    @app.post("/api/sessions/{sid}/analyze")
+    async def analyze(sid: str) -> dict[str, Any]:
+        ft.reanalyze(sid)
+        return ft.status_dict()
+
+    @app.delete("/api/sessions/{sid}")
+    def delete(sid: str) -> dict[str, Any]:
+        d = ft.session_path(sid)
+        if ft.current == sid and ft.status in ("talking", "analyzing"):
+            raise HTTPException(409, "진행 중인 세션은 삭제할 수 없습니다")
+        shutil.rmtree(d)
+        return {"deleted": sid}
+
+    @app.post("/api/tts/preview")
+    async def preview(body: PreviewBody) -> Response:
+        if ft.models is None:
+            raise HTTPException(409, "모델을 아직 불러오는 중입니다")
+        text = "Hi, I'm Alex. Let's have a relaxed chat in English today."
+        loop = asyncio.get_running_loop()
+        audio = await loop.run_in_executor(ft.models.tts_ex, lambda: ft.models.tts.synth(text, voice=body.voice,
+                                                                                         speed=body.speed))
+        buf = io.BytesIO()
+        sf.write(buf, audio, ft.models.tts.rate, format="WAV")
+        return Response(buf.getvalue(), media_type="audio/wav")
+
+    @app.websocket("/ws")
+    async def ws(socket: WebSocket) -> None:
+        await socket.accept()
+        q: asyncio.Queue = asyncio.Queue()
+        ft.hub.queues.add(q)
+
+        async def pump() -> None:
+            try:
+                await socket.send_json({"type": "status", **ft.status_dict()})
+                while True:
+                    await socket.send_json(await q.get())
+            except (WebSocketDisconnect, RuntimeError):
+                pass
+
+        sender = asyncio.create_task(pump())
+        try:
+            # Keep reading so a closed window/tab is noticed and this handler ends (needed for clean shutdown).
+            while (await socket.receive())["type"] != "websocket.disconnect":
+                pass
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+        finally:
+            sender.cancel()
+            ft.hub.queues.discard(q)
+
+    app.mount("/", StaticFiles(directory=STATIC, html=True), name="static")
+    return app

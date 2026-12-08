@@ -1,0 +1,41 @@
+# Copy to freetalk.toml (git-ignored) and adjust paths for your machine.
+# Every key is optional; defaults are in freetalk/config.py.
+
+[session]
+topic = "free talk about the learner's day and interests"
+level = "intermediate"          # beginner | intermediate | advanced
+
+# Option A: Ternary Bonsai 2.5 27B through the PrismML llama.cpp fork (needed for PTQ1_0).
+# FreeTalk starts the server itself if nothing is listening on base_url.
+[llm]
+backend = "openai"
+base_url = "http://127.0.0.1:8081"
+model = "bonsai"
+server_command = [
+    "C:/path/to/llama-prism/llama-server.exe",
+    "-m", "C:/path/to/Ternary-Bonsai-2.5-27B-PTQ1_0.gguf",
+    "-ngl", "99", "-fa", "on", "-c", "16384", "-np", "1",
+    "--temp", "0.8", "--top-p", "0.95", "--top-k", "20", "--min-p", "0",
+    "--host", "127.0.0.1", "--port", "8081", "--alias", "bonsai", "--jinja",
+]
+
+# Conversation: no thinking, so the first words come out in ~0.1-0.2 s.
+[llm.extra]
+chat_template_kwargs = { enable_thinking = false }
+
+# Post-session analysis: thinking on for more accurate error detection.
+[analysis.llm_extra]
+chat_template_kwargs = { enable_thinking = true }
+
+# Option B: Ollama
+# [llm]
+# backend = "ollama"
+# base_url = "http://127.0.0.1:11434"
+# model = "gemma4:12b"
+
+[tts]
+voice = "af_heart"              # Kokoro voices: af_heart, af_bella, am_michael, bf_emma, ...
+
+[audio]
+# input_device = 1              # see: freetalk devices
+# output_device = 3

@@ -1,0 +1,71 @@
+# FreeTalk
+
+로컬 AI와 실시간으로 영어 프리토킹을 하고, 대화가 끝나면 문법·표현·유창성 피드백을 받는 프로그램입니다.
+모든 모델이 PC에서 돌고, 음성과 대화 기록은 외부로 나가지 않습니다. 기획은 [docs/PLAN.md](docs/PLAN.md)를 보세요.
+
+## 구성
+
+| 역할 | 사용 기술 |
+|---|---|
+| 음성 감지 | Silero VAD (CPU) |
+| 음성 인식 | faster-whisper `large-v3-turbo` (GPU) |
+| 대화 LLM | OpenAI 호환 서버 또는 Ollama (기본 설정 예: Ternary Bonsai 2.5 27B + PrismML llama.cpp) |
+| 음성 합성 | Kokoro 82M (GPU) |
+
+## 설치
+
+```powershell
+uv sync --group dev
+```
+
+`freetalk.example.toml`을 `freetalk.toml`로 복사하고 LLM 서버 경로를 맞춥니다.
+`server_command`를 적어 두면 FreeTalk이 서버를 직접 켜고 끕니다.
+
+## 사용
+
+```powershell
+uv run freetalk app
+```
+
+FreeTalk 창이 열립니다. 주제와 난이도를 고르고 **대화 시작**을 누르세요. 대화를 끝내면 피드백을 만들어 리포트 화면을 보여 줍니다.
+지난 대화와 변화 그래프는 **기록**, 마이크·스피커·AI 목소리는 **설정**에서 바꿉니다.
+창 대신 브라우저로 열려면 `uv run freetalk app --browser`를 쓰세요.
+
+터미널에서만 쓰려면:
+
+```powershell
+uv run freetalk talk
+```
+
+헤드셋을 쓰세요 (스피커를 쓰면 AI 목소리가 마이크로 들어가 스스로 끼어들게 됩니다). Enter를 누르면 대화가 끝나고 피드백 리포트가 만들어집니다.
+
+```powershell
+uv run freetalk talk --topic "ordering at a cafe" --level beginner
+```
+
+| 명령 | 설명 |
+|---|---|
+| `freetalk app` | 화면(GUI)으로 실행 (`--browser`: 브라우저로 열기, `--test-input file.wav`: 마이크 대신 녹음 파일) |
+| `freetalk talk` | 터미널에서 대화 시작, 끝나면 피드백 생성 |
+| `freetalk talk --input-wav file.wav` | 마이크 대신 녹음 파일로 테스트 |
+| `freetalk analyze data/sessions/<세션>` | 저장된 세션 피드백 다시 생성 |
+| `freetalk bench` | 이 PC에서 구성요소별 지연 시간 측정 |
+| `freetalk say "문장" "pause:2" "문장" -o test.wav` | 테스트용 학습자 음성 만들기 |
+| `freetalk devices` | 오디오 장치 목록 (`freetalk.toml`의 `[audio]`에 지정) |
+
+세션 결과는 `data/sessions/<날짜_시각>/`에 저장됩니다: `user.wav`, `ai.wav`, `events.jsonl`, `transcript.json`, `analysis.json`, `report.md`.
+
+## 동작 방식
+
+- **대화 중에는 평가하지 않습니다.** 대화하면서 녹음과 이벤트만 기록하고, 평가는 끝난 뒤 녹음으로 다시 합니다.
+- **말 차례 판정**: 문장이 끝났으면 약 0.6초, "I think that…"처럼 덜 끝났으면 최대 3초까지 기다립니다.
+- **끼어들기**: AI가 말할 때 목소리가 들리면 AI 볼륨을 바로 줄이고, 0.5초가 지나면 무슨 말인지 확인해서 "yeah" 같은 맞장구면 계속 말하고 아니면 멈춥니다. 1.5초 이상 말하면 무조건 멈춥니다.
+- **피드백**: 유창성 지표(말 속도, 쉼, 필러, 반복)는 단어 타임스탬프로 코드가 계산하고, 문법·표현은 LLM이 분석한 뒤 원문과 대조해 검증합니다. 음성 인식이 불확실한 단어에 걸린 오류는 따로 표시합니다.
+
+## 테스트
+
+```powershell
+uv run pytest
+```
+
+`tests/test_engine.py`는 가짜 모델로 끼어들기, 맞장구, 말 이어가기 같은 실시간 시나리오를 재현합니다.

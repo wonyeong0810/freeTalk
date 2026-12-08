@@ -33,6 +33,7 @@ class Models:
         self.vad: Any = None
         self.asr: Any = None
         self.tts: Any = None
+        self.tts_ko: Any = None  # Supertonic, loaded the first time a Korean session starts
         self._pron: Any = None
 
     @classmethod
@@ -52,6 +53,18 @@ class Models:
                              loop.run_in_executor(m.tts_ex, m.tts.warmup))
         return m
 
+    async def tts_for(self, cfg: Config, language: str) -> Any:
+        if language != "ko":
+            return self.tts
+        if self.tts_ko is None:
+            from .models import SupertonicTTS
+
+            loop = asyncio.get_running_loop()
+            tts = await loop.run_in_executor(self.tts_ex, SupertonicTTS, cfg.tts)
+            await loop.run_in_executor(self.tts_ex, tts.warmup)
+            self.tts_ko = tts
+        return self.tts_ko
+
     def pronunciation_scorer(self) -> Any:
         """Loaded on first use (post-session analysis), then kept. Call from asr_ex (the GPU analysis thread)."""
         if self._pron is None:
@@ -63,7 +76,7 @@ class Models:
     def close(self) -> None:
         self.asr_ex.shutdown(wait=True)
         self.tts_ex.shutdown(wait=True)
-        self.vad = self.asr = self.tts = self._pron = None
+        self.vad = self.asr = self.tts = self.tts_ko = self._pron = None
         gc.collect()
         try:
             import torch
@@ -119,7 +132,10 @@ async def run_session(cfg: Config, models: Models, llm: LLMClient, *, input_wav:
     """Run one conversation until `stop` is set (or the input file ends). Returns the session folder."""
     loop = asyncio.get_running_loop()
     tts_speed, patience = level_params(cfg.session.level)
-    models.tts.speed = cfg.tts.speed * tts_speed
+    language = cfg.session.language if not cfg.session.exam else "en"
+    tts = await models.tts_for(cfg, language)
+    tts.speed = cfg.tts.speed * tts_speed
+    models.asr.language = language
     models.vad.reset()
 
     session_dir = new_session_dir(cfg)
@@ -145,22 +161,23 @@ async def run_session(cfg: Config, models: Models, llm: LLMClient, *, input_wav:
     exam = cfg.session.exam or None
     engine: CascadedEngine | ExamEngine
     if exam:
-        models.tts.speed = cfg.tts.speed  # examiners speak at normal speed
+        tts.speed = cfg.tts.speed  # examiners speak at normal speed
         script = build_script(exam)
         (session_dir / "exam.json").write_text(json.dumps(script.to_dict(), ensure_ascii=False, indent=2),
                                                encoding="utf-8")
-        engine = ExamEngine(cfg, script, vad=models.vad, asr=models.asr, tts=models.tts, playback=playback,
+        engine = ExamEngine(cfg, script, vad=models.vad, asr=models.asr, tts=tts, playback=playback,
                             log=log, transcript=transcript, asr_executor=models.asr_ex,
                             tts_executor=models.tts_ex)
     else:
-        convo = Conversation(system_prompt(cfg.session.topic, cfg.session.level, cfg.session.ai_name),
+        convo = Conversation(system_prompt(cfg.session.topic, cfg.session.level, cfg.session.ai_name, language),
                              max_turns=cfg.llm.max_history_turns)
-        engine = CascadedEngine(cfg, vad=models.vad, asr=models.asr, tts=models.tts, llm=llm, playback=playback,
+        engine = CascadedEngine(cfg, vad=models.vad, asr=models.asr, tts=tts, llm=llm, playback=playback,
                                 log=log, convo=convo, transcript=transcript, asr_executor=models.asr_ex,
                                 tts_executor=models.tts_ex, patience=patience * cfg.session.patience_scale)
 
     meta = {"started_at": started_at, "topic": cfg.session.topic, "topic_label": cfg.session.topic_label,
             "level": cfg.session.level, "engine": "exam" if exam else "cascaded", "exam": exam,
+            "language": language,
             "input": str(input_wav) if input_wav else "microphone", "config": asdict(cfg)}
     (session_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 

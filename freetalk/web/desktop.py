@@ -60,7 +60,8 @@ def run_app(cfg: Config, *, port: int = 8765, browser: bool = False, test_input:
     thread = threading.Thread(target=server.run, name="uvicorn", daemon=True)
     thread.start()
     _wait_ready(url, server)
-    webview.create_window("FreeTalk", url, width=1240, height=840, min_size=(900, 640))
+    title = "FreeTalk Korean" if cfg.session.language == "ko" else "FreeTalk"
+    webview.create_window(title, url, width=1240, height=840, min_size=(900, 640))
     try:
         webview.start()
     finally:

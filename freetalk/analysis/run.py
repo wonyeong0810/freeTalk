@@ -20,10 +20,12 @@ from .grammar import analyze_grammar, summarize
 # Priming Whisper with a disfluent prompt makes it keep fillers, repetitions and cut-off words.
 VERBATIM_PROMPT = ("Umm, let me think like, hmm... Okay, here's what I'm, like, thinking. "
                    "I- I went to the, uh, the store, and, um, I bought, uh, some stuff.")
+VERBATIM_PROMPT_KO = "음... 그러니까, 어, 저는 어제, 어, 친구를 만- 만났는데요, 음, 그 친구가, 어, 좀 늦었어요."
 
 
 def retranscribe(user_wav: Path, transcript: Transcript, cfg: Config,
-                 progress: Callable[[str], None] = print, asr: Any = None) -> list[dict[str, Any]]:
+                 progress: Callable[[str], None] = print, asr: Any = None,
+                 language: str = "en") -> list[dict[str, Any]]:
     """Blocking; run it in a worker thread. Pass `asr` to reuse an already loaded model of the same size."""
     from ..models import WhisperASR
 
@@ -31,6 +33,7 @@ def retranscribe(user_wav: Path, transcript: Transcript, cfg: Config,
     if own:
         progress(f"정밀 음성 인식 모델 로드 중 ({cfg.analysis.asr_model})")
         asr = WhisperASR(cfg.asr, model=cfg.analysis.asr_model)
+    asr.language = language
     audio = load_audio(user_wav, 16000)
     utterances = []
     last_ai = ""
@@ -45,7 +48,8 @@ def retranscribe(user_wav: Path, transcript: Transcript, cfg: Config,
         seg = audio[int(a * 16000) : int(b * 16000)]
         if len(seg) < 1600:
             continue
-        res = asr.transcribe(seg, words=True, prompt=VERBATIM_PROMPT, beam_size=cfg.analysis.asr_beam_size)
+        res = asr.transcribe(seg, words=True, prompt=VERBATIM_PROMPT_KO if language == "ko" else VERBATIM_PROMPT,
+                             beam_size=cfg.analysis.asr_beam_size)
         words = [{"text": w.text, "start": round(w.start + a, 3), "end": round(w.end + a, 3),
                   "prob": round(w.prob, 3)} for w in res.words if w.text]
         if not words:
@@ -133,16 +137,17 @@ async def analyze_session(session_dir: Path, cfg: Config, progress: Callable[[st
     transcript = Transcript.load(session_dir / "transcript.json")
     events = read_events(session_dir / "events.jsonl")
 
+    language = meta.get("language") or "en"
     reuse = asr if asr is not None and cfg.analysis.asr_model == cfg.asr.model else None
     loop = asyncio.get_running_loop()
     utterances = await loop.run_in_executor(
         asr_executor if reuse is not None else None,
-        retranscribe, session_dir / "user.wav", transcript, cfg, progress, reuse)
+        retranscribe, session_dir / "user.wav", transcript, cfg, progress, reuse, language)
     fluency = analyze_fluency(utterances, response_latencies(events, utterances))
     pronunciation: dict[str, Any] | None = None
     pron_results, g2p = None, None
     exam: dict[str, Any] | None = None
-    if cfg.analysis.pronunciation and utterances:
+    if cfg.analysis.pronunciation and utterances and language == "en":  # phoneme checks are English-only
         try:
             pron_results, g2p = await loop.run_in_executor(
                 asr_executor, check_pronunciation, session_dir / "user.wav", utterances, pronunciation_scorer,
@@ -158,23 +163,23 @@ async def analyze_session(session_dir: Path, cfg: Config, progress: Callable[[st
         if err:
             raise RuntimeError(err)
         model = cfg.analysis.llm_model or prof.llm.model
-        progress("문법·표현 분석 중…")
+        progress("Checking grammar and expressions…" if language == "ko" else "문법·표현 분석 중…")
         ac = cfg.analysis
         grammar = await analyze_grammar(llm, utterances, model=model, batch_size=ac.batch_size,
                                         low_conf=ac.low_confidence, num_ctx=ac.num_ctx,
                                         max_tokens=ac.max_tokens, extra=prof.analysis_extra,
-                                        fallback_extra=prof.llm.extra, progress=progress)
+                                        fallback_extra=prof.llm.extra, progress=progress, language=language)
         if pron_results is not None:
             from .pronunciation import misheard_words, summarize_pronunciation
 
             pronunciation = summarize_pronunciation(pron_results, misheard_words(grammar, utterances, g2p))
         acc = accuracy(grammar, fluency["words"])
-        progress("종합 피드백 작성 중…")
+        progress("Writing the summary…" if language == "ko" else "종합 피드백 작성 중…")
         try:
             summary = await summarize(llm, fluency, grammar, pronunciation=pronunciation, model=model,
                                       num_ctx=ac.num_ctx,
                                       max_tokens=ac.max_tokens, extra=prof.analysis_extra,
-                                      fallback_extra=prof.llm.extra)
+                                      fallback_extra=prof.llm.extra, language=language)
         except Exception as e:  # noqa: BLE001
             progress(f"  요약 생성 실패: {e}")
             summary = {}
@@ -198,6 +203,7 @@ async def analyze_session(session_dir: Path, cfg: Config, progress: Callable[[st
     analysis = {
         "session": {"id": session_dir.name, "started_at": meta["started_at"], "topic": meta["topic"],
                     "topic_label": meta.get("topic_label"), "level": meta["level"], "exam": meta.get("exam"),
+                    "language": language,
                     "duration_s": meta.get("duration_s", 0)},
         "fluency": fluency,
         "accuracy": acc,

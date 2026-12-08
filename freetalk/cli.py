@@ -20,8 +20,20 @@ def _setup_console() -> None:
             pass
 
 
+EDITIONS = {
+    # language practised, program name, description, default port, data sub-folder
+    "en": ("freetalk", "로컬 AI 영어 프리토킹", 8765, ""),
+    "ko": ("freetalk-ko", "FreeTalk Korean: speak Korean with a local AI, get feedback in English", 8766, "ko"),
+}
+
+
 def _load(args) -> Config:
     cfg = Config.load(args.config)
+    edition = getattr(args, "edition", "en")
+    cfg.session.language = edition
+    sub = EDITIONS[edition][3]
+    if sub:  # keep each edition's sessions and settings apart
+        cfg.session.data_dir = str(Path(cfg.session.data_dir) / sub)
     if getattr(args, "topic", None):
         cfg.session.topic = args.topic
     if getattr(args, "level", None):
@@ -236,15 +248,17 @@ async def _bench(cfg: Config, runs: int) -> None:
     print(f"\n예상 응답 지연 (턴 판정 대기 제외): 약 {est:.0f} ms + 출력 버퍼")
 
 
-def main() -> None:
+def main(edition: str = "en") -> None:
     _setup_console()
-    p = argparse.ArgumentParser(prog="freetalk", description="로컬 AI 영어 프리토킹")
+    prog, desc, port, _ = EDITIONS[edition]
+    p = argparse.ArgumentParser(prog=prog, description=desc)
     p.add_argument("--config", help="설정 TOML 파일 (기본: ./freetalk.toml)")
-    sub = p.add_subparsers(dest="cmd", required=True)
+    p.set_defaults(edition=edition)
+    sub = p.add_subparsers(dest="cmd")
 
-    w = sub.add_parser("app", help="화면(GUI)으로 실행")
+    w = sub.add_parser("app", help="화면(GUI)으로 실행 (기본)")
     w.add_argument("--browser", action="store_true", help="별도 창 대신 기본 웹 브라우저로 열기")
-    w.add_argument("--port", type=int, default=8765)
+    w.add_argument("--port", type=int, default=port)
     w.add_argument("--test-input", help="마이크 대신 이 WAV 파일을 입력으로 사용 (테스트용)")
     w.set_defaults(fn=cmd_app)
 
@@ -277,8 +291,16 @@ def main() -> None:
     d = sub.add_parser("devices", help="오디오 장치 목록")
     d.set_defaults(fn=cmd_devices)
 
-    args = p.parse_args()
+    argv = sys.argv[1:]
+    if not any(a in sub.choices for a in argv) and not any(a in ("-h", "--help") for a in argv):
+        argv = [*argv, "app"]  # no command: open the app
+    args = p.parse_args(argv)
     args.fn(args)
+
+
+def main_ko() -> None:
+    """Korean edition: foreigners practise Korean and get feedback in English."""
+    main("ko")
 
 
 if __name__ == "__main__":

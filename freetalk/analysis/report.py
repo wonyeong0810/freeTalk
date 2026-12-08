@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .grammar import ERROR_TYPES
+from .grammar import ERROR_TYPES, ERROR_TYPES_KO
 
 
 def ts(seconds: float) -> str:
@@ -27,6 +27,8 @@ def _delta(cur: Any, prev: Any, higher_is_better: bool) -> str:
 
 
 def render(a: dict[str, Any]) -> str:
+    if a["session"].get("language") == "ko":
+        return render_en(a)
     f = a["fluency"]
     acc = a["accuracy"]
     prev = a.get("previous") or {}
@@ -171,4 +173,96 @@ def render(a: dict[str, Any]) -> str:
             w(f"- {g['natural_alternative'] or g['corrected']}")
         w("")
 
+    return "\n".join(out)
+
+
+def _delta_en(cur: Any, prev: Any, higher_is_better: bool) -> str:
+    if cur is None or prev is None:
+        return ""
+    d = round(cur - prev, 2)
+    if d == 0:
+        return " (no change)"
+    better = (d > 0) == higher_is_better
+    return f" ({'+' if d > 0 else ''}{d}, {'better' if better else 'worse'})"
+
+
+def render_en(a: dict[str, Any]) -> str:
+    """English report for learners of Korean."""
+    f = a["fluency"]
+    acc = a["accuracy"]
+    prev = a.get("previous") or {}
+    pf, pa = prev.get("fluency", {}), prev.get("accuracy", {})
+    s = a.get("summary") or {}
+    out: list[str] = []
+    w = out.append
+
+    w(f"# Korean conversation feedback ({a['session']['started_at'][:16].replace('T', ' ')})\n")
+    w(f"- Topic: {a['session']['topic']}  ·  Level: {a['session']['level']}")
+    w(f"- Duration: {ts(a['session']['duration_s'])}  ·  {acc['utterances']} turns, {f['words']} words\n")
+    if s.get("overall_ko"):
+        w("## Overview\n")
+        w(s["overall_ko"] + "\n")
+
+    w("## Numbers\n")
+    w("| Area | Measure | This session | Note |")
+    w("|---|---|---|---|")
+    w(f"| Accuracy | Turns without errors | {_fmt(acc['error_free_ratio_pct'], '%')}{_delta_en(acc['error_free_ratio_pct'], pa.get('error_free_ratio_pct'), True)} | |")
+    w(f"| Accuracy | Errors per 100 words | {_fmt(acc['errors_per_100_words'])}{_delta_en(acc['errors_per_100_words'], pa.get('errors_per_100_words'), False)} | {acc['major_errors']} major |")
+    w(f"| Fluency | Speaking speed | {_fmt(f.get('spm'), ' syllables/min')}{_delta_en(f.get('spm'), pf.get('spm'), True)} | natives: about 250-350 |")
+    w(f"| Fluency | Words between pauses | {_fmt(f['mean_length_of_run'])}{_delta_en(f['mean_length_of_run'], pf.get('mean_length_of_run'), True)} | |")
+    w(f"| Fluency | Pauses over 1 s | {f['long_pauses']}{_delta_en(f['long_pauses'], pf.get('long_pauses'), False)} | |")
+    w(f"| Fluency | Fillers (음, 어…) | {f['fillers']}, {_fmt(f['fillers_per_100'])} per 100 words | |")
+    w(f"| Fluency | Repetitions / cut-off words | {f['repetitions']} / {f['fragments']} | |")
+    w(f"| Response | Time to start answering | {_fmt(f['response_latency_mean_s'], ' s')} on average | |")
+    w("")
+    if s.get("fluency_comment_ko"):
+        w(s["fluency_comment_ko"] + "\n")
+
+    if s.get("priorities_ko"):
+        w("## Fix these first\n")
+        for i, p in enumerate(s["priorities_ko"][:3], 1):
+            w(f"{i}. {p}")
+        w("")
+
+    with_errors = [g for g in a["grammar"] if g["errors"]]
+    w(f"## Grammar ({sum(len(g['errors']) for g in with_errors)} errors)\n")
+    failed = [g for g in a["grammar"] if g.get("failed")]
+    if failed:
+        w(f"> ⚠️ {len(failed)} turns could not be analyzed (LLM error). Run the analysis again to retry.\n")
+    if not with_errors and not failed:
+        w("No grammar errors found.\n")
+    for g in with_errors:
+        w(f"**[{ts(g['start'])}]** {g['original']}")
+        for e in g["errors"]:
+            flag = " ⚠️ unclear recording, listen to check" if e["uncertain"] else ""
+            w(f"- `{e['span']}` → `{e['correction']}` · {ERROR_TYPES_KO.get(e['type'], e['type'])} · {e['severity']}{flag}")
+            if e["explanation_ko"]:
+                w(f"  - {e['explanation_ko']}")
+        w(f"- Corrected: {g['corrected']}\n")
+
+    if f["long_pause_list"]:
+        w("## Where you got stuck\n")
+        for p in f["long_pause_list"][:10]:
+            kind = "mid-sentence" if p["kind"] == "mid_clause" else "between sentences"
+            w(f"- [{ts(p['t'])}] …{p['before']} ⏸ **{p['duration']} s** {p['after']}… ({kind})")
+        w("")
+
+    natural = [g for g in a["grammar"] if g["natural_alternative"]]
+    if natural:
+        w("## More natural Korean\n")
+        for g in natural[:12]:
+            w(f"- [{ts(g['start'])}] {g['corrected']}\n  → **{g['natural_alternative']}**")
+        w("")
+    if s.get("strengths_ko"):
+        w("## What went well\n")
+        for x in s["strengths_ko"]:
+            w(f"- {x}")
+        w("")
+    practice = [g for g in a["grammar"] if g["errors"] or g["natural_alternative"]][:5]
+    if practice:
+        w("## Say it again\n")
+        w("Read these out loud.\n")
+        for g in practice:
+            w(f"- {g['natural_alternative'] or g['corrected']}")
+        w("")
     return "\n".join(out)

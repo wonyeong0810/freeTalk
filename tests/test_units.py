@@ -305,3 +305,69 @@ def test_llm_profiles_resolve_over_the_default():
     o = llm_profile(cfg, "ollama:gemma4:12b")
     assert (o.llm.backend, o.llm.model, o.llm.server_command) == ("ollama", "gemma4:12b", [])
     assert llm_profile(cfg, "missing").name == "default"
+
+
+# ------------------------------------------------------------ Korean-learner mode
+
+def test_korean_unfinished_sentences_wait_longer():
+    c = TurnConfig()
+    assert required_silence_ms("어제 친구랑 홍대에 갔어요.", c) == c.complete_silence_ms
+    assert required_silence_ms("어제 친구랑 홍대에 갔는데", c) == c.incomplete_silence_ms
+    assert required_silence_ms("그래서 저는", c) == c.incomplete_silence_ms
+
+
+def test_korean_short_speech_is_classified():
+    assert classify_short_speech("음") == "backchannel"
+    assert classify_short_speech("잠깐만요, 질문 있어요") == "interrupt"
+
+
+def test_korean_grammar_schema_uses_korean_error_types():
+    from freetalk.analysis.grammar import schema_for
+
+    def enum(lang):
+        return schema_for(lang)["properties"]["items"]["items"]["properties"]["errors"]["items"]["properties"]["type"]["enum"]
+
+    assert "particle" in enum("ko") and "article" not in enum("ko")
+    assert "article" in enum("en") and "particle" not in enum("en")
+
+
+def test_korean_system_prompt_is_korean_only():
+    from freetalk.dialog import system_prompt
+
+    p = system_prompt("food", "beginner", "Jisu", language="ko")
+    assert "Korean" in p and "지수" in p
+    assert p != system_prompt("food", "beginner", "Jisu")
+
+
+def test_korean_fluency_counts_syllables():
+    words = [{"text": t, "start": i * 0.5, "end": i * 0.5 + 0.4, "prob": 0.9}
+             for i, t in enumerate(["저는", "학생이에요."])]
+    f = analyze_fluency([{"id": 1, "words": words}])
+    assert f["spm"] and f["spm"] > 0
+
+
+def test_korean_session_report_is_in_english():
+    from freetalk.analysis.report import render
+
+    f = {k: 0 for k in ["wpm", "articulation_wpm", "mean_length_of_run", "mid_clause_pauses", "long_pauses",
+                        "fillers", "fillers_per_100", "repetitions", "fragments", "unique_words", "mattr", "words"]}
+    f.update(spm=180, mid_clause_pause_mean_s=None, response_latency_mean_s=None, long_pause_list=[],
+             repetition_list=[], fragment_list=[], filler_breakdown={})
+    a = {"session": {"started_at": "2026-12-08T10:00:00", "topic": "t", "level": "beginner", "duration_s": 60,
+                     "language": "ko"},
+         "fluency": f, "accuracy": {"utterances": 1, "error_free_ratio_pct": 100, "errors_per_100_words": 0,
+                                    "major_errors": 0}, "grammar": [], "summary": {}}
+    md = render(a)
+    assert md.startswith("# Korean conversation feedback") and "syllables/min" in md and "발음" not in md
+
+
+def test_editions_fix_language_and_keep_data_apart():
+    from argparse import Namespace
+    from pathlib import Path
+
+    from freetalk.cli import _load
+
+    en = _load(Namespace(config=None, edition="en"))
+    ko = _load(Namespace(config=None, edition="ko"))
+    assert en.session.language == "en" and ko.session.language == "ko"
+    assert Path(ko.session.data_dir) == Path(en.session.data_dir) / "ko"

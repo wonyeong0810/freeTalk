@@ -32,6 +32,14 @@ MODES = [
     *({"id": k, **v} for k, v in EXAMS.items()),
 ]
 
+VOICES_KO = [
+    {"id": "F1", "label": "Female 1"}, {"id": "F2", "label": "Female 2"}, {"id": "F3", "label": "Female 3"},
+    {"id": "F4", "label": "Female 4"}, {"id": "F5", "label": "Female 5"},
+    {"id": "M1", "label": "Male 1"}, {"id": "M2", "label": "Male 2"}, {"id": "M3", "label": "Male 3"},
+    {"id": "M4", "label": "Male 4"}, {"id": "M5", "label": "Male 5"},
+]
+FREE_TOPIC_KO = "free talk in Korean about the learner's day, plans and interests"
+
 VOICES = [
     {"id": "af_heart", "label": "Heart (여성, 미국)"},
     {"id": "af_bella", "label": "Bella (여성, 미국)"},
@@ -52,6 +60,7 @@ SETTINGS = {
     "help_after_s": ("turn", "help_after_s"),
     "input_device": ("audio", "input_device"),
     "output_device": ("audio", "output_device"),
+    "ko_voice": ("tts", "ko_voice"),
     "chat_model": ("models", "chat"),
     "analysis_model": ("models", "analysis"),
     "asr_model": ("asr", "model"),
@@ -149,7 +158,7 @@ class FreeTalkApp:
 
     def status_dict(self) -> dict[str, Any]:
         return {"status": self.status, "message": self.message, "session": self.current,
-                "topic_label": self.cfg.session.topic_label}
+                "topic_label": self.cfg.session.topic_label, "language": self.cfg.session.language}
 
     # ---------------------------------------------------------------- models
 
@@ -278,14 +287,17 @@ class FreeTalkApp:
             raise HTTPException(409, "마이크 테스트가 끝난 뒤 시작하세요")
         if self.status != "ready":
             raise HTTPException(409, "지금은 대화를 시작할 수 없습니다: " + (self.message or self.status))
+        if mode in EXAMS and self.cfg.session.language == "ko":
+            raise HTTPException(400, "Test modes are for English learners")
         if mode in EXAMS:
             self.cfg.session.exam = mode
             self.cfg.session.topic = EXAMS[mode]["label"] + " speaking test"
             self.cfg.session.topic_label = EXAMS[mode]["label"]
         elif mode == "free":
             self.cfg.session.exam = ""
-            self.cfg.session.topic = topic.strip() or FREE_TOPIC
-            self.cfg.session.topic_label = topic.strip() or "자유 대화"
+            ko = self.cfg.session.language == "ko"
+            self.cfg.session.topic = topic.strip() or (FREE_TOPIC_KO if ko else FREE_TOPIC)
+            self.cfg.session.topic_label = topic.strip() or ("Free talk" if ko else "자유 대화")
         else:
             raise HTTPException(400, f"알 수 없는 모드: {mode}")
         self.cfg.session.level = level
@@ -433,7 +445,7 @@ class FreeTalkApp:
                 "id": d.name, "started_at": meta.get("started_at"), "topic": meta.get("topic"),
                 "topic_label": meta.get("topic_label") or meta.get("topic"), "level": meta.get("level"),
                 "duration_s": meta.get("duration_s"), "input": meta.get("input"), "analyzed": False,
-                "exam": meta.get("exam"),
+                "exam": meta.get("exam"), "language": meta.get("language") or "en",
             }
             a = d / "analysis.json"
             if a.exists():
@@ -444,7 +456,7 @@ class FreeTalkApp:
                                 exam_score=(data.get("exam") or {}).get("overall"), metrics={
                         "error_free_ratio_pct": acc.get("error_free_ratio_pct"),
                         "errors_per_100_words": acc.get("errors_per_100_words"),
-                        "wpm": f.get("wpm"), "mean_length_of_run": f.get("mean_length_of_run"),
+                        "wpm": f.get("wpm"), "spm": f.get("spm"), "mean_length_of_run": f.get("mean_length_of_run"),
                         "fillers_per_100": f.get("fillers_per_100"), "long_pauses": f.get("long_pauses"),
                         "mattr": f.get("mattr"), "words": f.get("words"), "utterances": acc.get("utterances"),
                         "clear_ratio_pct": (data.get("pronunciation") or {}).get("clear_ratio_pct"),
@@ -511,7 +523,7 @@ def create_app(cfg: Config, test_input: Path | None = None) -> FastAPI:
             devices = list_devices()
         except Exception as e:  # noqa: BLE001
             devices = {"inputs": [], "outputs": [], "error": str(e)}
-        return {"modes": MODES, "llms": ft.llm_choices(), "asr_models": ASR_MODELS, "voices": VOICES, "settings": ft.settings(), "devices": devices,
+        return {"modes": MODES, "llms": ft.llm_choices(), "asr_models": ASR_MODELS, "voices": VOICES, "voices_ko": VOICES_KO, "settings": ft.settings(), "devices": devices,
                 "test_mode": test_input is not None, "model": cfg.llm.model}
 
     @app.put("/api/settings")
@@ -573,12 +585,14 @@ def create_app(cfg: Config, test_input: Path | None = None) -> FastAPI:
     async def preview(body: PreviewBody) -> Response:
         if ft.models is None:
             raise HTTPException(409, "모델을 아직 불러오는 중입니다")
-        text = "Hi, I'm Alex. Let's have a relaxed chat in English today."
+        korean = body.voice in {v["id"] for v in VOICES_KO}
+        tts = await ft.models.tts_for(ft.cfg, "ko" if korean else "en")
+        text = ("안녕하세요, 저는 지수예요. 오늘은 한국어로 편하게 이야기해요." if korean
+                else "Hi, I'm Alex. Let's have a relaxed chat in English today.")
         loop = asyncio.get_running_loop()
-        audio = await loop.run_in_executor(ft.models.tts_ex, lambda: ft.models.tts.synth(text, voice=body.voice,
-                                                                                         speed=body.speed))
+        audio = await loop.run_in_executor(ft.models.tts_ex, lambda: tts.synth(text, voice=body.voice, speed=body.speed))
         buf = io.BytesIO()
-        sf.write(buf, audio, ft.models.tts.rate, format="WAV")
+        sf.write(buf, audio, tts.rate, format="WAV")
         return Response(buf.getvalue(), media_type="audio/wav")
 
     @app.websocket("/ws")

@@ -29,6 +29,27 @@ ERROR_TYPES = {
     "other": "기타",
 }
 
+# Error types for learners of Korean (labels in English: the feedback language for this mode).
+ERROR_TYPES_KO = {
+    "particle": "Particle",
+    "conjugation": "Verb/adjective ending",
+    "speech_level": "Politeness level",
+    "honorific": "Honorifics",
+    "verb_tense": "Tense",
+    "connective": "Connecting ending",
+    "word_order": "Word order",
+    "word_choice": "Word choice",
+    "collocation": "Natural word combination",
+    "missing_word": "Missing word",
+    "extra_word": "Unnecessary word",
+    "counter": "Counter / number",
+    "negation": "Negation",
+    "question_form": "Question form",
+    "mispronounced": "Pronunciation",
+    "other": "Other",
+}
+ALL_ERROR_TYPES = {**ERROR_TYPES, **ERROR_TYPES_KO}
+
 SCHEMA = {
     "type": "object",
     "properties": {
@@ -44,7 +65,7 @@ SCHEMA = {
                             "type": "object",
                             "properties": {
                                 "span": {"type": "string"},
-                                "type": {"type": "string", "enum": list(ERROR_TYPES)},
+                                "type": {"type": "string", "enum": list(ERROR_TYPES)},  # per language: schema_for()
                                 "correction": {"type": "string"},
                                 "explanation_ko": {"type": "string"},
                                 "severity": {"type": "string", "enum": ["major", "minor"]},
@@ -78,6 +99,33 @@ Rules:
 - "natural_alternative": how a native speaker would naturally say the same thing in conversation, keeping the learner's meaning and every name. Use an empty string if the utterance is already natural.
 - "self_corrections": phrases in the RAW text where the learner restarted or corrected themselves (e.g. "I go- I went"). Empty list if none.
 - Return an item for every utterance id, even if it has no errors."""
+
+
+SYSTEM_KO = """You are an expert teacher of Korean as a foreign language, reviewing the SPOKEN Korean of a learner whose first language is English, transcribed from a recorded conversation.
+For each learner utterance, report real grammar and usage errors. Write every explanation in clear, simple English.
+
+Rules:
+- This is casual speech in polite 해요체 by default. Do NOT flag natural spoken features: dropped subjects and particles that natives also drop in speech (e.g. "저 학생이에요", "밥 먹었어요"), short answers ("네, 좋아요."), contractions (뭐, 근데, 거, 게).
+- Do NOT flag spacing (띄어쓰기), punctuation or spelling: the text comes from speech recognition.
+- DO flag: wrong particles (은/는 vs 이/가, 을/를, 에 vs 에서, 로/으로, 한테/에게), wrong verb or adjective endings and conjugation (irregulars like 듣다→들어요, 춥다→추워요), tense, wrong connecting endings (-아서/어서 vs -니까, -고, -는데), politeness level that is wrong for talking to a stranger (반말 to the AI, or mixing levels in one utterance), wrong honorifics (-시- for oneself, 드시다/계시다 misuse), word order, words that do not fit, missing words, counters (한 개, 두 명, 세 시).
+- Names and non-Korean words are NOT errors: people, places, shows, games, brands, and English words the learner uses on purpose. Never flag, translate or replace them, and keep them in "corrected" and "natural_alternative".
+- A word that makes no sense in context and cannot be a name is probably a mispronounced word the speech recognizer wrote down as something else; if a similar-sounding word clearly fits, report it with type "mispronounced", the heard word as span and the intended word as correction.
+- "span" must be copied EXACTLY from the utterance text (the smallest part that is wrong). "correction" replaces that span.
+- "explanation_ko": despite the field name, write ONE short sentence in English explaining the rule, so the learner can apply it next time (e.g. "에서 marks where an action happens; 에 marks a destination or where something exists.").
+- severity: "major" if it changes or obscures meaning or is a basic rule; otherwise "minor".
+- "corrected": the utterance with only the errors fixed (keep the learner's wording otherwise), in Korean.
+- "natural_alternative": how a native speaker would naturally say the same thing in conversation (polite 해요체), in Korean, keeping the learner's meaning and every name. Use an empty string if the utterance is already natural.
+- "self_corrections": phrases in the RAW text where the learner restarted or corrected themselves (e.g. "친구를 만- 만났어요"). Empty list if none.
+- Return an item for every utterance id, even if it has no errors."""
+
+
+def schema_for(language: str) -> dict[str, Any]:
+    import copy
+
+    schema = copy.deepcopy(SCHEMA)
+    types = list(ERROR_TYPES_KO if language == "ko" else ERROR_TYPES)
+    schema["properties"]["items"]["items"]["properties"]["errors"]["items"]["properties"]["type"]["enum"] = types
+    return schema
 
 
 def clean_words(words: list[dict[str, Any]]) -> str:
@@ -125,7 +173,7 @@ def validate(item: dict[str, Any], utt: dict[str, Any], low_conf: float) -> dict
         errors.append({
             "span": span,
             "correction": corr,
-            "type": e.get("type") if e.get("type") in ERROR_TYPES else "other",
+            "type": e.get("type") if e.get("type") in ALL_ERROR_TYPES else "other",
             "explanation_ko": (e.get("explanation_ko") or "").strip(),
             "severity": e.get("severity") if e.get("severity") in ("major", "minor") else "minor",
             "asr_confidence": round(conf, 2) if conf is not None else None,
@@ -150,31 +198,35 @@ def validate(item: dict[str, Any], utt: dict[str, Any], low_conf: float) -> dict
 async def analyze_grammar(llm: LLMClient, utterances: list[dict[str, Any]], *, model: str | None,
                           batch_size: int, low_conf: float, num_ctx: int, max_tokens: int = 8192,
                           extra: dict | None = None, fallback_extra: dict | None = None,
-                          progress: Callable[[str], None] | None = None) -> list[dict[str, Any]]:
+                          progress: Callable[[str], None] | None = None,
+                          language: str = "en") -> list[dict[str, Any]]:
     """Each batch is tried with `extra` (e.g. thinking on), then once with `fallback_extra` (e.g. thinking off).
     Utterances whose batch fails both times are returned with failed=True, never as "no errors"."""
     for u in utterances:
         u["clean"] = clean_words(u["words"]) or u["text"]
     results: list[dict[str, Any]] = []
-    todo = [u for u in utterances if len(u["clean"].split()) >= 2]
+    # Korean: one eojeol can be a whole sentence ("먹었어요"), so count syllables instead of words.
+    todo = [u for u in utterances
+            if len(u["clean"].split()) >= 2 or sum(1 for ch in u["clean"] if "가" <= ch <= "힣") >= 4]
+    system, schema = (SYSTEM_KO if language == "ko" else SYSTEM), schema_for(language)
     for i in range(0, len(todo), batch_size):
         batch = todo[i : i + batch_size]
         lines = []
         for u in batch:
             lines.append(f'id: {u["id"]}\nAI said before: "{u.get("context", "")}"\n'
                          f'Learner (cleaned): "{u["clean"]}"\nLearner (raw, with hesitations): "{u["text"]}"')
-        messages = [{"role": "system", "content": SYSTEM},
+        messages = [{"role": "system", "content": system},
                     {"role": "user", "content": "\n\n".join(lines)}]
         by_id: dict[str, Any] | None = None
         for attempt, ex in enumerate((extra, extra if fallback_extra is None else fallback_extra)):
             try:
-                data = await llm.complete_json(messages, SCHEMA, model=model, num_ctx=num_ctx,
+                data = await llm.complete_json(messages, schema, model=model, num_ctx=num_ctx,
                                                max_tokens=max_tokens, extra=ex)
                 by_id = {str(it.get("id")): it for it in data.get("items", []) if isinstance(it, dict)}
                 break
             except Exception as e:  # noqa: BLE001 - malformed or truncated output
                 if progress and attempt == 0:
-                    progress(f"  다시 시도하는 중 ({e})")
+                    progress(f"  {'Retrying' if language == 'ko' else '다시 시도하는 중'} ({e})")
         for u in batch:
             item = validate((by_id or {}).get(u["id"], {}), u, low_conf)
             if by_id is None or u["id"] not in by_id:
@@ -207,9 +259,21 @@ Every example you give must be quoted from the learner's actual utterances or th
 - pronunciation_comment_ko: 1-2 sentences on the pronunciation check (sounds that came out as other sounds, with the words). If no pronunciation data or no issues, say briefly that no typical confusion was found. A pronunciation issue may be one of the priorities if it repeats."""
 
 
+SUMMARY_SYSTEM_KO = """You are an encouraging but honest Korean speaking coach for a learner whose first language is English.
+Write all feedback in clear, natural English (the JSON field names end in _ko, but the content must be English). Quote the learner's Korean exactly when you give examples.
+Use ONLY the numbers and examples provided; never invent numbers. Never mention JSON field names; use plain terms: speaking speed (syllables per minute; natives speak about 250-350 in conversation), pauses, fillers (음, 어), repetitions.
+Every example you give must be quoted from the learner's actual utterances or the error/pause examples provided; never make up sentences the learner did not say.
+- overall_ko: 2-3 sentences summarising this conversation.
+- strengths_ko: 2-3 specific things the learner did well.
+- priorities_ko: up to 3 concrete things to fix first, most important first, each with a Korean example from the data and the corrected form. Give fewer if there are fewer real issues; do not pad with generic advice.
+- fluency_comment_ko: 1-2 sentences interpreting the fluency numbers (speed, pauses, fillers, repetitions).
+- pronunciation_comment_ko: an empty string (pronunciation is not checked in Korean mode yet)."""
+
+
 async def summarize(llm: LLMClient, fluency: dict[str, Any], grammar: list[dict[str, Any]], *,
                     pronunciation: dict[str, Any] | None = None, model: str | None, num_ctx: int, max_tokens: int = 8192,
-                    extra: dict | None = None, fallback_extra: dict | None = None) -> dict[str, Any]:
+                    extra: dict | None = None, fallback_extra: dict | None = None,
+                    language: str = "en") -> dict[str, Any]:
     grammar = [g for g in grammar if not g.get("failed")]
     # Words the recognizer wrote wrongly because of pronunciation ("Burry" for "very"): quote the intended
     # word, otherwise the summary praises or corrects a sentence the learner never said.
@@ -254,7 +318,9 @@ async def summarize(llm: LLMClient, fluency: dict[str, Any], grammar: list[dict[
         }
     import json
 
-    messages = [{"role": "system", "content": SUMMARY_SYSTEM},
+    if language == "ko":
+        flu = {k: v for k, v in flu.items() if k not in ("wpm", "articulation_wpm", "mattr")}
+    messages = [{"role": "system", "content": SUMMARY_SYSTEM_KO if language == "ko" else SUMMARY_SYSTEM},
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]
     try:
         return await llm.complete_json(messages, SUMMARY_SCHEMA, model=model, num_ctx=num_ctx,

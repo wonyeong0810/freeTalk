@@ -72,6 +72,7 @@ def analyze_fluency(utterances: list[dict[str, Any]], response_latencies: list[f
     repetitions: list[dict[str, Any]] = []
     fragments: list[dict[str, Any]] = []
     content_tokens: list[str] = []
+    syllables = 0  # Hangul syllables (Korean speech rate is measured in syllables per minute)
 
     for u in utterances:
         ws = u["words"]
@@ -91,6 +92,7 @@ def analyze_fluency(utterances: list[dict[str, Any]], response_latencies: list[f
             else:
                 n_words += 1
                 run += 1
+                syllables += sum(1 for ch in w["text"] if "가" <= ch <= "힣")
                 token = norm_word(w["text"])
                 if token:
                     content_tokens.append(token)
@@ -127,6 +129,7 @@ def analyze_fluency(utterances: list[dict[str, Any]], response_latencies: list[f
         "speaking_time_s": round(speaking_time, 1),
         "wpm": round(n_words / (speaking_time / 60), 1) if speaking_time > 0 else None,
         "articulation_wpm": round(n_words / (phonation / 60), 1) if n_words else None,
+        "spm": round(syllables / (speaking_time / 60), 1) if syllables and speaking_time > 0 else None,
         "mean_length_of_run": round(statistics.mean(runs), 2) if runs else None,
         "pauses": len(pauses),
         "mid_clause_pauses": len(mid),

@@ -18,10 +18,12 @@ dependencies = [
     "fastapi>=0.165.2",
     "uvicorn[standard]>=0.30",
     "pywebview>=6.2.1",
+    "supertonic>=1.3.1",
 ]
 
 [project.scripts]
 freetalk = "freetalk.cli:main"
+freetalk-ko = "freetalk.cli:main_ko"
 
 [dependency-groups]
 dev = ["pytest>=8", "pytest-asyncio>=0.24"]

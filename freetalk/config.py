@@ -57,6 +57,7 @@ class ASRConfig:
     # Live recognition: a disfluent, mixed-language prompt makes Whisper write what was actually said
     # (fillers, broken grammar, Korean names) instead of a cleaned-up guess.
     prompt: str = "Um, so I, uh, I watched 런닝맨 with, like, my friend Minjun. It was, uh, it was so fun."
+    prompt_ko: str = "음, 그러니까 저는, 어, 어제 친구랑 홍대에 갔는데요, 음, 진짜 재밌었어요."
 
 
 @dataclass
@@ -85,6 +86,8 @@ class TTSConfig:
     device: str = "cuda"
     speed: float = 1.0
     volume: float = 0.9
+    ko_voice: str = "F1"  # Supertonic voices: F1-F5, M1-M5
+    ko_steps: int = 4  # Supertonic quality steps: more is better but slower (CPU ~0.1 s per step and sentence)
 
 
 @dataclass
@@ -110,6 +113,7 @@ class SessionConfig:
     ai_name: str = "Alex"
     patience_scale: float = 1.0  # multiplies how long we wait before treating a pause as the end of a turn
     exam: str = ""  # "" (free talk) | ielts | toefl | toeic
+    language: str = "en"  # the language being practised: "en" (feedback in Korean) | "ko" (feedback in English)
 
 
 @dataclass

@@ -12,7 +12,8 @@ from .turn import normalize
 
 _HALLUCINATIONS = frozenset(
     {"thank you", "thanks for watching", "thank you for watching", "you", "bye",
-     "subscribe", "please subscribe", "thank you very much"}
+     "subscribe", "please subscribe", "thank you very much",
+     "시청해 주셔서 감사합니다", "시청해주셔서 감사합니다", "구독과 좋아요 부탁드립니다", "감사합니다", "구독"}
 )
 
 
@@ -50,13 +51,14 @@ class WhisperASR:
         from faster_whisper import WhisperModel
 
         self.cfg = cfg
+        self.language = "en"  # set per session: "en" or "ko"
         self.model = WhisperModel(model or cfg.model, device=cfg.device, compute_type=cfg.compute_type)
 
     def transcribe(self, audio: np.ndarray, *, words: bool = False, prompt: str | None = None,
                    beam_size: int | None = None) -> ASRResult:
         segments, _info = self.model.transcribe(
             audio.astype(np.float32),
-            language="en",
+            language=self.language,
             beam_size=beam_size or self.cfg.beam_size,
             word_timestamps=words,
             without_timestamps=not words,
@@ -84,7 +86,8 @@ class WhisperASR:
         return result
 
     def text(self, audio: np.ndarray) -> str:
-        return self.transcribe(audio, prompt=self.cfg.prompt or None).text
+        prompt = self.cfg.prompt_ko if self.language == "ko" else self.cfg.prompt
+        return self.transcribe(audio, prompt=prompt or None).text
 
     def warmup(self) -> None:
         self.transcribe(np.zeros(16000, dtype=np.float32))
@@ -115,3 +118,36 @@ class KokoroTTS:
 
     def warmup(self) -> None:
         self.synth("Hello there.")
+
+
+class SupertonicTTS:
+    """Korean voice (Kokoro has no Korean). ONNX on the CPU; output resampled to the Kokoro rate."""
+
+    rate = 24000
+
+    def __init__(self, cfg: TTSConfig):
+        from supertonic import TTS
+
+        self.cfg = cfg
+        self.speed = cfg.speed
+        self.tts = TTS(model="supertonic-3")
+        self._styles: dict[str, object] = {}
+
+    def _style(self, voice: str):
+        if voice not in self._styles:
+            self._styles[voice] = self.tts.get_voice_style(voice)
+        return self._styles[voice]
+
+    def synth(self, text: str, voice: str | None = None, speed: float | None = None) -> np.ndarray:
+        from .audio import resample
+
+        wav, _dur = self.tts.synthesize(text, voice_style=self._style(voice or self.cfg.ko_voice), lang="ko",
+                                        total_steps=self.cfg.ko_steps, speed=1.05 * (speed or self.speed),
+                                        silence_duration=0.1)
+        audio = np.asarray(wav, dtype=np.float32).reshape(-1)
+        if not len(audio):
+            return audio
+        return resample(audio, self.tts.sample_rate, self.rate) * self.cfg.volume
+
+    def warmup(self) -> None:
+        self.synth("안녕하세요.")

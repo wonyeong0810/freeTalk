@@ -97,14 +97,34 @@ def previous_metrics(session_dir: Path) -> dict[str, Any] | None:
         f = p / "analysis.json"
         if f.exists():
             data = json.loads(f.read_text(encoding="utf-8"))
+            pron = data.get("pronunciation") or {}
             return {"session": p.name, "fluency": {k: v for k, v in data["fluency"].items() if not k.endswith("_list")},
-                    "accuracy": data["accuracy"]}
+                    "accuracy": data["accuracy"],
+                    "pronunciation": {k: v for k, v in pron.items() if k not in ("issues", "by_type")}}
     return None
 
 
+def check_pronunciation(user_wav: Path, utterances: list[dict[str, Any]], get_scorer: Callable[[], Any] | None,
+                        progress: Callable[[str], None]) -> tuple[list[dict[str, Any]], Any]:
+    """Blocking (GPU). get_scorer: returns a cached PronunciationScorer; None loads one just for this call.
+    Returns (per-utterance results, the G2P for later use)."""
+    from .pronunciation import PronunciationScorer, score_pronunciation
+
+    progress("발음 확인 중…")
+    scorer = get_scorer() if get_scorer else PronunciationScorer()
+    try:
+        return score_pronunciation(load_audio(user_wav, 16000), utterances, scorer), scorer.g2p
+    finally:
+        if get_scorer is None:
+            del scorer
+            gc.collect()
+
+
 async def analyze_session(session_dir: Path, cfg: Config, progress: Callable[[str], None] = print,
-                          asr: Any = None, asr_executor: Any = None) -> Path:
-    """asr/asr_executor: reuse the live session's recognizer when it is the same model as the analysis one."""
+                          asr: Any = None, asr_executor: Any = None,
+                          pronunciation_scorer: Callable[[], Any] | None = None) -> Path:
+    """asr/asr_executor: reuse the live session's recognizer when it is the same model as the analysis one.
+    pronunciation_scorer: factory returning a cached scorer (the app keeps it loaded between sessions)."""
     import asyncio
 
     meta = json.loads((session_dir / "meta.json").read_text(encoding="utf-8"))
@@ -117,6 +137,16 @@ async def analyze_session(session_dir: Path, cfg: Config, progress: Callable[[st
         asr_executor if reuse is not None else None,
         retranscribe, session_dir / "user.wav", transcript, cfg, progress, reuse)
     fluency = analyze_fluency(utterances, response_latencies(events, utterances))
+    pronunciation: dict[str, Any] | None = None
+    pron_results, g2p = None, None
+    if cfg.analysis.pronunciation and utterances:
+        try:
+            pron_results, g2p = await loop.run_in_executor(
+                asr_executor, check_pronunciation, session_dir / "user.wav", utterances, pronunciation_scorer,
+                progress)
+        except Exception as e:  # noqa: BLE001 - feedback without this part is still useful
+            progress(f"  발음 확인 실패: {e}")
+            pronunciation = {"error": str(e)}
 
     llm = LLMClient(cfg.llm)
     try:
@@ -130,10 +160,15 @@ async def analyze_session(session_dir: Path, cfg: Config, progress: Callable[[st
                                         low_conf=ac.low_confidence, num_ctx=ac.num_ctx,
                                         max_tokens=ac.max_tokens, extra=ac.llm_extra,
                                         fallback_extra=cfg.llm.extra, progress=progress)
+        if pron_results is not None:
+            from .pronunciation import misheard_words, summarize_pronunciation
+
+            pronunciation = summarize_pronunciation(pron_results, misheard_words(grammar, utterances, g2p))
         acc = accuracy(grammar, fluency["words"])
         progress("종합 피드백 작성 중…")
         try:
-            summary = await summarize(llm, fluency, grammar, model=model, num_ctx=ac.num_ctx,
+            summary = await summarize(llm, fluency, grammar, pronunciation=pronunciation, model=model,
+                                      num_ctx=ac.num_ctx,
                                       max_tokens=ac.max_tokens, extra=ac.llm_extra,
                                       fallback_extra=cfg.llm.extra)
         except Exception as e:  # noqa: BLE001
@@ -149,6 +184,7 @@ async def analyze_session(session_dir: Path, cfg: Config, progress: Callable[[st
         "fluency": fluency,
         "accuracy": acc,
         "grammar": grammar,
+        "pronunciation": pronunciation,
         "summary": summary,
         "utterances": utterances,
         "previous": previous_metrics(session_dir),

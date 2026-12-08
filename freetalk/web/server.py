@@ -109,6 +109,7 @@ class FreeTalkApp:
         self.server = ManagedServer(cfg.llm)
         self.task: asyncio.Task | None = None
         self.stop_event: asyncio.Event | None = None
+        self.mic_testing = False
         self.sessions_dir = Path(cfg.session.data_dir) / "sessions"
         self.settings_path = Path(cfg.session.data_dir) / "settings.json"
         self._load_settings()
@@ -183,6 +184,8 @@ class FreeTalkApp:
     # ---------------------------------------------------------------- sessions
 
     def start_session(self, topic: str, label: str, level: str) -> None:
+        if self.mic_testing:
+            raise HTTPException(409, "마이크 테스트가 끝난 뒤 시작하세요")
         if self.status != "ready":
             raise HTTPException(409, "지금은 대화를 시작할 수 없습니다: " + (self.message or self.status))
         self.cfg.session.topic = topic
@@ -222,12 +225,72 @@ class FreeTalkApp:
         progress = lambda m: self.hub.publish({"type": "analysis", "session": session_dir.name, "message": m})  # noqa: E731
         try:
             await analyze_session(session_dir, self.cfg, progress=progress,
-                                  asr=self.models.asr, asr_executor=self.models.asr_ex)
+                                  asr=self.models.asr, asr_executor=self.models.asr_ex,
+                                  pronunciation_scorer=self.models.pronunciation_scorer)
             self.hub.publish({"type": "analysis_done", "session": session_dir.name})
         except Exception as e:  # noqa: BLE001
             self.hub.publish({"type": "analysis_failed", "session": session_dir.name, "message": str(e)})
         finally:
             self.set_status("ready", "")
+
+    # ---------------------------------------------------------------- mic test
+
+    @property
+    def mic_test_path(self) -> Path:
+        return Path(self.cfg.session.data_dir) / "mic_test.wav"
+
+    async def mic_test(self, device: int | None, seconds: float = 4.0) -> dict[str, Any]:
+        """Record a few seconds from `device`, stream its level, then report loudness, speech detection and ASR text."""
+        import numpy as np
+
+        from ..audio import SoundDeviceMic
+        from ..session import mic_level
+
+        if self.status != "ready" or self.models is None or self.mic_testing:
+            raise HTTPException(409, "지금은 마이크를 테스트할 수 없습니다")
+        a = self.cfg.audio
+        self.mic_testing = True
+        frames: list[np.ndarray] = []
+        try:
+            try:
+                mic = SoundDeviceMic(a.mic_rate, a.frame_samples, device=device)
+            except Exception as e:  # noqa: BLE001
+                raise HTTPException(400, f"마이크를 열 수 없습니다: {e}") from e
+            mic.start()
+            try:
+                for _ in range(int(seconds * a.mic_rate / a.frame_samples)):
+                    _, f = await asyncio.wait_for(mic.queue.get(), 2.0)
+                    frames.append(f)
+                    self.hub.publish({"type": "mic_level", "v": round(mic_level(f), 3)})
+            except asyncio.TimeoutError as e:
+                raise HTTPException(400, "마이크에서 소리가 들어오지 않습니다. 다른 장치를 골라 보세요") from e
+            finally:
+                mic.close()
+        finally:
+            self.mic_testing = False
+
+        audio = np.concatenate(frames)
+        self.mic_test_path.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(self.mic_test_path, audio, a.mic_rate)
+        peak_db = round(float(20 * np.log10(np.max(np.abs(audio)) + 1e-9)), 1)
+        vad = self.models.vad
+        vad.reset()
+        probs = [vad.prob(f) for f in frames]
+        vad.reset()
+        speech_s = round(sum(p >= self.cfg.vad.start_threshold for p in probs) * a.frame_samples / a.mic_rate, 1)
+        text = ""
+        if speech_s >= 0.3:
+            loop = asyncio.get_running_loop()
+            text = await loop.run_in_executor(self.models.asr_ex, self.models.asr.text, audio)
+        if peak_db < -40:
+            verdict, ok = "소리가 거의 들어오지 않아요. 다른 마이크를 고르거나 Windows에서 마이크 음량을 올려 주세요.", False
+        elif peak_db > -0.5:
+            verdict, ok = "소리가 너무 커서 찌그러질 수 있어요. 마이크 음량을 조금 낮춰 주세요.", False
+        elif speech_s < 0.5:
+            verdict, ok = "소리는 들어오지만 말소리로 감지되지 않았어요. 마이크에 가까이 대고 말해 보세요.", False
+        else:
+            verdict, ok = "잘 들려요.", True
+        return {"ok": ok, "verdict": verdict, "peak_db": peak_db, "speech_s": speech_s, "text": text}
 
     def stop_session(self) -> None:
         if self.stop_event:
@@ -274,6 +337,7 @@ class FreeTalkApp:
                         "wpm": f.get("wpm"), "mean_length_of_run": f.get("mean_length_of_run"),
                         "fillers_per_100": f.get("fillers_per_100"), "long_pauses": f.get("long_pauses"),
                         "mattr": f.get("mattr"), "words": f.get("words"), "utterances": acc.get("utterances"),
+                        "clear_ratio_pct": (data.get("pronunciation") or {}).get("clear_ratio_pct"),
                     })
                 except Exception:  # noqa: BLE001
                     pass
@@ -285,6 +349,10 @@ class StartBody(BaseModel):
     topic: str
     label: str = ""
     level: str = "intermediate"
+
+
+class MicTestBody(BaseModel):
+    device: int | None = None
 
 
 class PreviewBody(BaseModel):
@@ -381,6 +449,16 @@ def create_app(cfg: Config, test_input: Path | None = None) -> FastAPI:
         shutil.rmtree(d)
         return {"deleted": sid}
 
+    @app.post("/api/mic/test")
+    async def mic_test(body: MicTestBody) -> dict[str, Any]:
+        return await ft.mic_test(body.device)
+
+    @app.get("/api/mic/test.wav")
+    def mic_test_wav() -> FileResponse:
+        if not ft.mic_test_path.exists():
+            raise HTTPException(404, "녹음이 없습니다")
+        return FileResponse(ft.mic_test_path, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+
     @app.post("/api/tts/preview")
     async def preview(body: PreviewBody) -> Response:
         if ft.models is None:
@@ -417,6 +495,13 @@ def create_app(cfg: Config, test_input: Path | None = None) -> FastAPI:
         finally:
             sender.cancel()
             ft.hub.queues.discard(q)
+
+    @app.middleware("http")
+    async def no_stale_ui(request, call_next):
+        response = await call_next(request)
+        if not request.url.path.startswith("/api/"):
+            response.headers.setdefault("Cache-Control", "no-cache")  # revalidate so updates show up at once
+        return response
 
     app.mount("/", StaticFiles(directory=STATIC, html=True), name="static")
     return app

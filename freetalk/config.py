@@ -34,6 +34,8 @@ class TurnConfig:
     incomplete_silence_ms: int = 2500
     max_utterance_s: float = 45.0
     help_after_s: float = 8.0
+    # Start the reply (LLM + TTS) while still waiting out the end-of-turn silence; play it only if the turn ends.
+    speculative: bool = True
 
 
 @dataclass
@@ -90,9 +92,10 @@ class AnalysisConfig:
     batch_size: int = 6
     low_confidence: float = 0.55
     num_ctx: int = 16384
-    max_tokens: int = 8192
+    max_tokens: int = 4096  # thinking budget + JSON; a runaway reply fails fast and falls back
     # Extra request fields for analysis requests, e.g. enable reasoning for better accuracy.
     llm_extra: dict = field(default_factory=dict)
+    pronunciation: bool = True  # phoneme-level check of sounds Korean learners often confuse (r/l, f/p, th/s ...)
 
 
 @dataclass

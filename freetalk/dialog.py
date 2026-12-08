@@ -72,6 +72,12 @@ class Conversation:
             return self.messages.pop()["content"]
         return None
 
+    def preview_messages(self, user_text: str) -> list[dict[str, str]]:
+        """LLM messages as they would be after add_user(user_text), without changing the history."""
+        tmp = Conversation(self.system, self.max_turns, [dict(m) for m in self.messages])
+        tmp.add_user(user_text)
+        return tmp.llm_messages()
+
     def llm_messages(self) -> list[dict[str, str]]:
         recent = self.messages[-self.max_turns * 2 :]
         while recent and recent[0]["role"] != "user":

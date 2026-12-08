@@ -201,3 +201,61 @@ async def test_learner_continues_while_ai_is_preparing_reply():
     assert not any(m["role"] == "user" for m in h.convo.messages)
     await h.until(lambda: h.engine.state is State.AI_SPEAKING, max_frames=1500)
     assert [t["text"] for t in h.turns("user")] == ["I went to the park with my dog."]
+
+
+class CountingLLM(FakeLLM):
+    def __init__(self):
+        super().__init__()
+        self.calls: list[list[dict]] = []
+
+    async def stream_chat(self, messages):
+        self.calls.append(messages)
+        async for tok in super().stream_chat(messages):
+            yield tok
+
+
+async def test_speculative_reply_is_ready_when_the_turn_ends():
+    h = Harness()
+    h.llm = h.engine.llm = CountingLLM()
+    h.llm.replies = ["Nice! What did you see there?"]
+    h.asr.text_value = "I went to the park."
+    await h.frames("speech", 30)
+    await h.until(lambda: h.engine.state is State.AI_SPEAKING)
+    t = h.types()
+    assert t.index("spec_start") < t.index("user_turn_end") < t.index("spec_used")
+    assert len(h.llm.calls) == 1 and h.llm.calls[0][-1]["content"] == "I went to the park."
+    used = next(e for e in h.events if e["type"] == "spec_used")
+    assert used["ready_chunks"] >= 1  # audio was synthesized before the turn was confirmed
+    start = next(e for e in h.events if e["type"] == "ai_speech_start")
+    assert start["latency_ms"] < 100  # nothing left to wait for but the output buffer
+    assert h.turns("ai") == [] or h.turns("ai")[0]["text"]
+    await h.until(lambda: h.engine.state is State.LISTENING)
+    assert h.turns("ai")[0]["text"] == "Nice! What did you see there?"
+    assert [m["role"] for m in h.convo.messages] == ["user", "assistant"]
+
+
+async def test_speculative_reply_is_dropped_when_the_learner_goes_on():
+    h = Harness()
+    h.llm = h.engine.llm = CountingLLM()
+    h.llm.replies = ["Wrong guess.", "Oh, with your dog?"]
+    h.asr.text_value = "I went to the park."
+    await h.frames("speech", 30)
+    await h.frames("silence", 9)  # past VAD end + ASR, before the 0.5 s turn wait is over
+    assert "spec_start" in h.types() and h.engine.state is State.ENDPOINTING
+    h.asr.text_value = "I went to the park with my dog."
+    await h.frames("speech", 20)
+    assert "spec_dropped" in h.types()
+    await h.until(lambda: h.engine.state is State.LISTENING and h.turns("ai"))
+    assert h.turns("ai")[0]["text"] == "Oh, with your dog?"
+    assert [t["text"] for t in h.turns("user")] == ["I went to the park with my dog."]
+    assert h.llm.calls[-1][-1]["content"] == "I went to the park with my dog."
+    assert not any(e["type"] == "ai_chunk" and "Wrong" in e["text"] for e in h.events)
+
+
+async def test_no_speculation_for_unfinished_sentences():
+    h = Harness()
+    h.asr.text_value = "I think that"
+    await h.frames("speech", 20)
+    await h.frames("silence", 30)
+    assert "spec_start" not in h.types()
+

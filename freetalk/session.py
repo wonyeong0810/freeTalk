@@ -32,6 +32,7 @@ class Models:
         self.vad: Any = None
         self.asr: Any = None
         self.tts: Any = None
+        self._pron: Any = None
 
     @classmethod
     async def load(cls, cfg: Config, progress: Progress = print) -> "Models":
@@ -50,10 +51,18 @@ class Models:
                              loop.run_in_executor(m.tts_ex, m.tts.warmup))
         return m
 
+    def pronunciation_scorer(self) -> Any:
+        """Loaded on first use (post-session analysis), then kept. Call from asr_ex (the GPU analysis thread)."""
+        if self._pron is None:
+            from .analysis.pronunciation import PronunciationScorer
+
+            self._pron = PronunciationScorer()
+        return self._pron
+
     def close(self) -> None:
         self.asr_ex.shutdown(wait=True)
         self.tts_ex.shutdown(wait=True)
-        self.vad = self.asr = self.tts = None
+        self.vad = self.asr = self.tts = self._pron = None
         gc.collect()
         try:
             import torch

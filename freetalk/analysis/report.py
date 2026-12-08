@@ -32,6 +32,8 @@ def render(a: dict[str, Any]) -> str:
     prev = a.get("previous") or {}
     pf = prev.get("fluency", {})
     pa = prev.get("accuracy", {})
+    pr = a.get("pronunciation") or {}
+    pp = prev.get("pronunciation") or {}
     s = a.get("summary") or {}
     out: list[str] = []
     w = out.append
@@ -58,6 +60,8 @@ def render(a: dict[str, Any]) -> str:
     w(f"| 유창성 | 반복 / 끊긴 단어 | {f['repetitions']}회 / {f['fragments']}회 | |")
     w(f"| 어휘 | 서로 다른 단어 수 | {f['unique_words']}개 | |")
     w(f"| 어휘 | 어휘 다양도 (MATTR) | {_fmt(f['mattr'])}{_delta(f['mattr'], pf.get('mattr'), True)} | 0~1, 높을수록 다양 |")
+    if pr.get("scored_words"):
+        w(f"| 발음 | 헷갈리는 소리 없이 말한 단어 | {_fmt(pr['clear_ratio_pct'], '%')}{_delta(pr['clear_ratio_pct'], pp.get('clear_ratio_pct'), True)} | {pr['scored_words']}단어 확인 |")
     w(f"| 반응 | AI 말이 끝난 뒤 말 시작까지 | 평균 {_fmt(f['response_latency_mean_s'], '초')} | |")
     w("")
     if s.get("fluency_comment_ko"):
@@ -93,6 +97,22 @@ def render(a: dict[str, Any]) -> str:
             kind = "문장 중간" if p["kind"] == "mid_clause" else "문장 사이"
             w(f"- [{ts(p['t'])}] …{p['before']} ⏸ **{p['duration']}초** {p['after']}… ({kind})")
         w("")
+
+    if pr.get("scored_words"):
+        w("## 발음\n")
+        w("한국어 화자가 자주 헷갈리는 소리(r/l, f/p, v/b, th, z, 긴/짧은 모음 등)를 단어별로 확인했습니다.\n")
+        if s.get("pronunciation_comment_ko"):
+            w(s["pronunciation_comment_ko"] + "\n")
+        if not pr["by_type"]:
+            w("다른 소리로 들린 곳이 없습니다.\n")
+        for g in pr["by_type"]:
+            w(f"- **{g['label']}** {g['count']}회: {', '.join(g['words'][:8])}")
+            if g["tip"]:
+                w(f"  - {g['tip']}")
+        w("")
+    elif pr.get("error"):
+        w("## 발음\n")
+        w(f"발음 확인을 하지 못했습니다: {pr['error']}\n")
 
     stumbles = f["repetition_list"] or f["fragment_list"] or any(g["self_corrections"] for g in a["grammar"])
     if stumbles or f["filler_breakdown"]:

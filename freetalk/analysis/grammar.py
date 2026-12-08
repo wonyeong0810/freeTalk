@@ -7,6 +7,7 @@ from typing import Any, Callable
 
 from ..llm import LLMClient
 from .fluency import is_filler, is_fragment, norm_word
+from .pronunciation import replace_words
 
 ERROR_TYPES = {
     "verb_tense": "시제",
@@ -24,6 +25,7 @@ ERROR_TYPES = {
     "question_form": "의문문 형태",
     "negation": "부정문",
     "comparative": "비교급",
+    "mispronounced": "발음",
     "other": "기타",
 }
 
@@ -67,6 +69,7 @@ For each learner utterance, report real grammar and usage errors.
 Rules:
 - This is casual speech. Do NOT flag normal spoken features: contractions, sentence fragments that are natural in conversation ("Yeah, pretty good."), starting with "And"/"So", informal words.
 - Do NOT flag punctuation or capitalization; they come from speech recognition.
+- A word that makes no sense in context (often a non-word or odd name such as "Burry", "pay melee") is usually a MISPRONOUNCED word written down by the speech recognizer. Korean speakers often say p for f, b for v, l for r (and r for l), s or t for th, d for th, j for z, and confuse long/short vowels. Find the word they most likely meant: it must SOUND almost the same (same number of syllables, same consonants except for these swaps), not merely fit the context ("Burry" -> "very", "pay melee" or "Pamelee" -> "family", "lice" -> "rice", "sink" -> "think"; "Pamelee" -> "parents" would be wrong because it does not sound like it), and report it with type "mispronounced", the heard word(s) as span and the intended word as correction. Use "mispronounced" only for this case.
 - "span" must be copied EXACTLY from the utterance text (the smallest part that is wrong). "correction" replaces that span.
 - "explanation_ko": one short sentence in Korean explaining why, so the learner can apply it next time. Write Korean in Hangul only: never use Chinese characters (한자) or Japanese.
 - severity: "major" if it changes or obscures meaning or is a basic grammar rule; otherwise "minor".
@@ -99,6 +102,10 @@ def _span_confidence(span: str, words: list[dict[str, Any]]) -> float | None:
     return min(probs) if probs else None
 
 
+def _words_only(s: str) -> list[str]:
+    return re.sub(r"[^\w\s']", " ", s.lower()).split()
+
+
 def validate(item: dict[str, Any], utt: dict[str, Any], low_conf: float) -> dict[str, Any]:
     text = utt["clean"]
     lower = text.lower()
@@ -107,8 +114,8 @@ def validate(item: dict[str, Any], utt: dict[str, Any], low_conf: float) -> dict
     for e in item.get("errors", []):
         span = (e.get("span") or "").strip()
         corr = (e.get("correction") or "").strip()
-        if not span or span.lower() not in lower or span.lower() == corr.lower():
-            continue  # hallucinated or no-op correction
+        if not span or span.lower() not in lower or _words_only(span) == _words_only(corr):
+            continue  # hallucinated, or only punctuation/capitalization (decided by the ASR, not the learner)
         key = (span.lower(), corr.lower())
         if key in seen:
             continue
@@ -182,8 +189,9 @@ SUMMARY_SCHEMA = {
         "strengths_ko": {"type": "array", "items": {"type": "string"}},
         "priorities_ko": {"type": "array", "items": {"type": "string"}},
         "fluency_comment_ko": {"type": "string"},
+        "pronunciation_comment_ko": {"type": "string"},
     },
-    "required": ["overall_ko", "strengths_ko", "priorities_ko", "fluency_comment_ko"],
+    "required": ["overall_ko", "strengths_ko", "priorities_ko", "fluency_comment_ko", "pronunciation_comment_ko"],
 }
 
 SUMMARY_SYSTEM = """You are an encouraging but honest English speaking coach for a Korean learner.
@@ -194,24 +202,39 @@ Every example you give must be quoted from the learner's actual utterances or th
 - overall_ko: 2-3 sentences summarising this conversation.
 - strengths_ko: 2-3 specific things the learner did well.
 - priorities_ko: up to 3 concrete things to fix first, most important first, each with an example from the data. Give fewer if there are fewer real issues; do not pad with generic advice.
-- fluency_comment_ko: 1-2 sentences interpreting the fluency numbers (speed, pauses, fillers, repetitions)."""
+- fluency_comment_ko: 1-2 sentences interpreting the fluency numbers (speed, pauses, fillers, repetitions).
+- pronunciation_comment_ko: 1-2 sentences on the pronunciation check (sounds that came out as other sounds, with the words). If no pronunciation data or no issues, say briefly that no typical confusion was found. A pronunciation issue may be one of the priorities if it repeats."""
 
 
 async def summarize(llm: LLMClient, fluency: dict[str, Any], grammar: list[dict[str, Any]], *,
-                    model: str | None, num_ctx: int, max_tokens: int = 8192,
+                    pronunciation: dict[str, Any] | None = None, model: str | None, num_ctx: int, max_tokens: int = 8192,
                     extra: dict | None = None, fallback_extra: dict | None = None) -> dict[str, Any]:
     grammar = [g for g in grammar if not g.get("failed")]
+    # Words the recognizer wrote wrongly because of pronunciation ("Burry" for "very"): quote the intended
+    # word, otherwise the summary praises or corrects a sentence the learner never said.
+    misheard: dict[str, list[tuple[str, str]]] = {}
+    for i in (pronunciation or {}).get("issues", []):
+        if i.get("source") == "transcript":
+            misheard.setdefault(i["utt"], []).append((i["heard_as"], i["word"]))
+
+    def as_meant(g: dict[str, Any], text: str) -> str:
+        for heard, word in misheard.get(g["id"], []):
+            text = replace_words(text, heard, word)
+        return text
+
     counts: dict[str, int] = {}
     examples = []
     for g in grammar:
         for e in g["errors"]:
             counts[e["type"]] = counts.get(e["type"], 0) + 1
             if len(examples) < 15:
-                examples.append({"said": g["original"], "error": e["span"], "fix": e["correction"], "type": e["type"]})
-    flu = {k: v for k, v in fluency.items() if not k.endswith("_list")}
+                examples.append({"said": as_meant(g, g["original"]), "error": e["span"], "fix": e["correction"],
+                                 "type": e["type"]})
+    # unique_words is left out: the model kept calling that count "어휘 다양도" (that is mattr)
+    flu = {k: v for k, v in fluency.items() if not k.endswith("_list") and k != "unique_words"}
     payload = {
-        "learner_utterances": [g["raw"] for g in grammar],
-        "natural_alternatives": [{"said": g["original"], "natural": g["natural_alternative"]}
+        "learner_utterances": [as_meant(g, g["raw"]) for g in grammar],
+        "natural_alternatives": [{"said": as_meant(g, g["original"]), "natural": g["natural_alternative"]}
                                  for g in grammar if g["natural_alternative"]][:10],
         "utterances": len(grammar),
         "utterances_without_errors": sum(1 for g in grammar if not g["errors"]),
@@ -221,6 +244,13 @@ async def summarize(llm: LLMClient, fluency: dict[str, Any], grammar: list[dict[
         "long_pause_examples": [{"before": p["before"], "after": p["after"], "seconds": p["duration"]}
                                 for p in fluency.get("long_pause_list", [])[:5]],
     }
+    if pronunciation and "error" not in pronunciation:
+        payload["pronunciation"] = {
+            "words_checked": pronunciation.get("scored_words"),
+            "words_with_issues": pronunciation.get("words_with_issues"),
+            "sound_confusions": [{"sound": g["label"], "times": g["count"], "words": g["words"][:5]}
+                                 for g in pronunciation.get("by_type", [])[:6]],
+        }
     import json
 
     messages = [{"role": "system", "content": SUMMARY_SYSTEM},

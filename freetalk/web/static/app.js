@@ -401,7 +401,7 @@ const METRICS = [
   { k: "mean_length_of_run", src: "fluency", label: "한 번에 이어 말한 단어", unit: "단어", better: "up", desc: "쉬지 않고 이어 말한 평균" },
   { k: "fillers_per_100", src: "fluency", label: "필러", unit: "/100단어", better: "down", desc: "um, uh 같은 말" },
   { k: "long_pauses", src: "fluency", label: "1초 넘게 멈춤", unit: "회", better: "down", desc: "말이 막혀 길게 멈춘 횟수" },
-  { k: "mattr", src: "fluency", label: "어휘 다양도", unit: "", better: "up", desc: "0~1, 높을수록 다양한 단어" },
+  { k: "clear_ratio_pct", src: "pronunciation", label: "발음이 또렷한 단어", unit: "%", better: "up", desc: "헷갈리는 소리 없이 말한 단어 비율" },
   { k: "response_latency_median_s", src: "fluency", label: "대답 시작까지", unit: "초", better: "down", desc: "AI 말이 끝난 뒤 말을 시작하기까지" },
 ];
 
@@ -541,10 +541,28 @@ async function viewReport(id) {
           <div class="row" style="flex-wrap:wrap">${corrections.map((c) => `<span class="chip ok">"${esc(c)}"</span>`).join("") || '<span class="muted">없음</span>'}</div></div>
       </div></div>`;
 
+    const pr = a.pronunciation;
+    const pronIssues = pr?.issues || [];
+    const pronHtml = !pr
+      ? '<div class="card empty">이 대화는 발음 확인 기능이 생기기 전에 분석됐어요. ‘다시 분석’을 누르면 확인해요.</div>'
+      : pr.error ? `<div class="banner bad">발음을 확인하지 못했어요: ${esc(pr.error)}</div>`
+      : `<p class="muted small" style="margin:0">한국어 화자가 자주 헷갈리는 소리(r/l, f/p, v/b, th, z, 긴/짧은 모음 등)를 단어별로 확인했어요.
+          ${pr.scored_words}단어 중 ${pr.scored_words - pr.words_with_issues}단어는 헷갈리는 소리 없이 말했어요.</p>
+        ${s.pronunciation_comment_ko ? `<div class="card summary">${esc(s.pronunciation_comment_ko)}</div>` : ""}
+        ${pr.by_type.length ? pr.by_type.map((g) => `<div class="card err-card">
+          <div class="head"><span class="chip accent">${esc(g.label)}</span><span class="muted small">${g.count}회</span></div>
+          ${g.tip ? `<div>${esc(g.tip)}</div>` : ""}
+          <ul class="err-list">${pronIssues.filter((i) => i.expected === g.expected && i.heard === g.heard).map((i) => `<li>
+            <div class="row">${playBtn(i.t - 0.25, i.end + 0.25)}<b>${esc(i.word)}</b>${i.heard_as ? `<span class="muted">‘${esc(i.heard_as)}’(으)로 들림</span>` : ""}
+            <span class="muted small">${fmtTime(i.t)} · /${esc(i.phones.join(" "))}/</span></div></li>`).join("")}</ul>
+          </div>`).join("") : '<div class="card empty">다른 소리로 들린 곳이 없어요.</div>'}
+        <p class="muted small">녹음만으로 판단하는 자동 확인이라 틀릴 수 있어요. ▶로 직접 들어 보세요.</p>`;
+
     const tabs = [
       ["grammar", `문법 오류 ${withErr.reduce((n, g) => n + g.errors.length, 0)}`, grammarHtml],
       ["pauses", `막힌 지점 ${pauses.length}`, pauseHtml],
       ["natural", `더 자연스러운 표현 ${natural.length}`, naturalHtml],
+      ["pron", `발음 ${pronIssues.length}`, pronHtml],
       ["stumble", "버벅인 부분", stumbleHtml],
       ["transcript", "전체 대화", `<div class="card transcript">${transcriptHtml}</div>`],
     ];
@@ -622,6 +640,7 @@ async function viewHistory() {
     ["wpm", "말 속도", " WPM", "높을수록 막힘 없이 말해요"],
     ["mean_length_of_run", "한 번에 이어 말한 단어", "단어", "높을수록 좋아요"],
     ["fillers_per_100", "필러 (100단어당)", "회", "낮을수록 좋아요"],
+    ["clear_ratio_pct", "발음이 또렷한 단어", "%", "높을수록 좋아요"],
   ];
   const chartHtml = analyzed.length >= 2
     ? `<div class="grid charts">${charts.map(([k, label, unit, hint]) => {
@@ -652,7 +671,12 @@ async function viewSettings() {
   view.innerHTML = `<div class="page">
     <div class="page-head"><div><h1>설정</h1><p>대화 중에는 바꿀 수 없어요.</p></div></div>
     <div class="card">
-      <div class="field"><label>마이크<span class="hint">헤드셋 마이크를 고르세요</span></label>${devSelect("input_device", dev.inputs, s.input_device, dev.default_input)}</div>
+      <div class="field"><label>마이크<span class="hint">헤드셋 마이크를 고르세요</span></label>
+        <div class="row">${devSelect("input_device", dev.inputs, s.input_device, dev.default_input)}<button class="btn" id="mic-test">테스트</button></div></div>
+      <div class="mic-test" id="mic-panel" hidden>
+        <div class="meter"><div id="mic-meter"></div></div>
+        <div id="mic-result" class="small"></div>
+      </div>
       <div class="field"><label>스피커<span class="hint">헤드셋을 쓰면 AI 목소리가 마이크로 다시 들어가지 않아요</span></label>${devSelect("output_device", dev.outputs, s.output_device, dev.default_output)}</div>
       <div class="field"><label>AI 목소리</label>
         <div class="row"><select id="voice">${opts.voices.map((v) => `<option value="${v.id}" ${v.id === s.voice ? "selected" : ""}>${esc(v.label)}</option>`).join("")}</select>
@@ -667,6 +691,31 @@ async function viewSettings() {
     <div class="section row" style="justify-content:flex-end"><button class="btn primary" id="save">저장</button></div>
     <p class="muted small">대화 모델: ${esc(opts.model)}${opts.test_mode ? " · 테스트 입력 모드" : ""}</p>
   </div>`;
+
+  const offMic = onMessage((m) => {
+    if (m.type === "mic_level") $("#mic-meter").style.width = `${Math.round(m.v * 100)}%`;
+  });
+  unmount = offMic;
+  $("#mic-test").addEventListener("click", async (e) => {
+    const btn = e.target;
+    const value = $("#input_device").value;
+    btn.disabled = true;
+    $("#mic-panel").hidden = false;
+    $("#mic-result").innerHTML = `<span class="muted">4초 동안 영어로 아무 말이나 해 보세요…</span>`;
+    try {
+      const r = await api("/api/mic/test", { method: "POST", body: { device: value === "" ? null : Number(value) } });
+      $("#mic-result").innerHTML = `<div class="row" style="flex-wrap:wrap">
+          <span class="chip ${r.ok ? "ok" : "warn"}">${esc(r.verdict)}</span>
+          <span class="muted">최대 음량 ${r.peak_db} dB · 말소리 ${r.speech_s}초</span>
+          <button class="btn" id="mic-play">녹음 듣기</button></div>
+        ${r.text ? `<div style="margin-top:8px">알아들은 말: <b>${esc(r.text)}</b></div>` : ""}`;
+      $("#mic-play").addEventListener("click", () => new Audio(`/api/mic/test.wav?t=${Date.now()}`).play().catch((err) => toast(err.message)));
+    } catch (err) {
+      $("#mic-result").innerHTML = `<span class="chip bad">${esc(err.message)}</span>`;
+    }
+    $("#mic-meter").style.width = "0%";
+    btn.disabled = false;
+  });
 
   for (const k of ["tts_speed", "patience_scale"]) {
     $(`#${k}`).addEventListener("input", (e) => { $(`#${k}_v`).textContent = `${e.target.value}×`; });

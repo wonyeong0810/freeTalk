@@ -69,6 +69,9 @@ class Response:
     playing: bool = False
     t_play: float = 0.0
     first_token_t: float | None = None
+    held: bool = False  # speculative: audio is kept back until the turn is confirmed
+    held_audio: list[tuple[int, str, np.ndarray]] = field(default_factory=list)
+    spec_text: str = ""
 
 
 class CascadedEngine:
@@ -119,6 +122,8 @@ class CascadedEngine:
 
         # AI response
         self.response: Response | None = None
+        self._spec: Response | None = None
+
         self._chunk_ids = itertools.count(1)
         self._chunk_owner: dict[int, Response] = {}
         self.last_ai_end_mic_t: float | None = None
@@ -160,6 +165,7 @@ class CascadedEngine:
             if ev == "start" and not self._force_endpoint:
                 self._asr_epoch += 1
                 self._asr_text = None
+                self._drop_spec()
                 self._set_state(State.USER_SPEAKING)
             else:
                 self._check_endpoint()
@@ -221,6 +227,7 @@ class CascadedEngine:
             if epoch == self._asr_epoch and self.state is State.ENDPOINTING:
                 self._asr_text = text
                 self.log.emit("asr_partial", text=text)
+                self._maybe_speculate(text)
                 self._check_endpoint()
 
         self._spawn(job())
@@ -240,6 +247,7 @@ class CascadedEngine:
             self._finalize_user_turn(text)
 
     def _discard_utterance(self) -> None:
+        self._drop_spec()
         self.log.emit("noise_discarded")
         self.utt_frames = []
         self._force_endpoint = False
@@ -254,7 +262,13 @@ class CascadedEngine:
         self.convo.add_user(text)
         wait_ms = self.tracker.silence_ms if not self.tracker.speaking else 0.0
         self.log.emit("user_turn_end", text=text, wait_ms=round(wait_ms))
-        self.start_response("user", wait_ms=wait_ms)
+        spec, self._spec = self._spec, None
+        if spec is not None and spec.spec_text == text:
+            self._promote_spec(spec, wait_ms)
+        else:
+            if spec is not None:
+                self._cancel_spec(spec)
+            self.start_response("user", wait_ms=wait_ms)
 
     def _commit_pending_user(self) -> None:
         if self.pending_user:
@@ -283,8 +297,58 @@ class CascadedEngine:
         resp.task = self._spawn(self._respond(resp))
         return resp
 
-    async def _respond(self, resp: Response) -> None:
-        messages = self.convo.llm_messages()
+    # ------------------------------------------------------------------ speculative reply
+
+    def _maybe_speculate(self, text: str) -> None:
+        """Start generating the reply during the end-of-turn wait; the audio is held until the turn ends."""
+        if not self.cfg.turn.speculative or self._force_endpoint or not text.strip():
+            return
+        if self._spec is not None:
+            if self._spec.spec_text == text:
+                return
+            self._drop_spec()
+        if required_silence_ms(text, self.cfg.turn, self.patience) > self.cfg.turn.default_silence_ms:
+            return  # sentence sounds unfinished: they will probably go on
+        resp = Response(kind="user", t_trigger=self.log.now(), held=True, spec_text=text)
+        self._spec = resp
+        self.log.emit("spec_start", text=text)
+        resp.task = self._spawn(self._respond(resp, self.convo.preview_messages(text)))
+
+    def _cancel_spec(self, resp: Response) -> None:
+        if resp.task and not resp.task.done():
+            resp.task.cancel()
+        self.log.emit("spec_dropped")
+
+    def _drop_spec(self) -> None:
+        if self._spec is not None:
+            self._cancel_spec(self._spec)
+            self._spec = None
+
+    def _promote_spec(self, resp: Response, wait_ms: float) -> None:
+        resp.t_trigger = self.log.now()
+        resp.wait_ms = wait_ms
+        resp.held = False
+        self.response = resp
+        self._set_state(State.RESPONDING)
+        self.log.emit("spec_used", ready_chunks=len(resp.held_audio), done=resp.generation_done)
+        held, resp.held_audio = resp.held_audio, []
+        for cid, sentence, audio in held:
+            self._deliver(resp, cid, sentence, audio)
+        if resp.generation_done:
+            self._maybe_finish(resp)
+
+    def _deliver(self, resp: Response, cid: int, sentence: str, audio: np.ndarray) -> None:
+        if resp.held:
+            resp.held_audio.append((cid, sentence, audio))
+            return
+        resp.chunks.append((cid, sentence, len(audio)))
+        self._chunk_owner[cid] = resp
+        self.playback.enqueue(cid, audio)
+        self.log.emit("ai_chunk", chunk=cid, text=sentence)
+
+    async def _respond(self, resp: Response, messages: list[dict[str, str]] | None = None) -> None:
+        if messages is None:
+            messages = self.convo.llm_messages()
         chunker = SentenceChunker()
         queue: asyncio.Queue[str | None] = asyncio.Queue()
 
@@ -309,11 +373,7 @@ class CascadedEngine:
                 audio = await self._loop.run_in_executor(self.tts_executor, self.tts.synth, sentence)
                 if len(audio) == 0:
                     continue
-                cid = next(self._chunk_ids)
-                resp.chunks.append((cid, sentence, len(audio)))
-                self._chunk_owner[cid] = resp
-                self.playback.enqueue(cid, audio)
-                self.log.emit("ai_chunk", chunk=cid, text=sentence)
+                self._deliver(resp, next(self._chunk_ids), sentence, audio)
 
         try:
             async with asyncio.TaskGroup() as tg:
@@ -507,3 +567,4 @@ class CascadedEngine:
         for t in list(self._tasks):
             t.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
+

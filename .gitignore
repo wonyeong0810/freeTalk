@@ -7,3 +7,6 @@ freetalk.toml
 *.egg-info/
 dist/
 build/
+
+# private planning doc
+docs/PLAN.md

@@ -89,7 +89,8 @@ def cmd_talk(args) -> None:
             if args.no_analyze:
                 return None
             print("\n대화가 끝났습니다. 피드백을 만드는 중…")
-            return await analyze_session(session_dir, cfg, asr=models.asr, asr_executor=models.asr_ex)
+            return await analyze_session(session_dir, cfg, asr=models.asr, asr_executor=models.asr_ex,
+                                         pronunciation_scorer=models.pronunciation_scorer)
         finally:
             await llm.aclose()
             if models:

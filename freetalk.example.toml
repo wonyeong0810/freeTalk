@@ -23,9 +23,12 @@ server_command = [
 [llm.extra]
 chat_template_kwargs = { enable_thinking = false }
 
-# Post-session analysis: thinking on for more accurate error detection.
+# Post-session analysis: thinking on for more accurate error detection, capped at 1024 thinking tokens.
+# Uncapped, this model sometimes thinks for 8000+ tokens (80 s) and fails; capped: 12-18 s per batch.
 [analysis.llm_extra]
 chat_template_kwargs = { enable_thinking = true }
+thinking_budget_tokens = 1024
+reasoning_budget_message = " Time is up. Write the final JSON now."
 
 # Option B: Ollama
 # [llm]

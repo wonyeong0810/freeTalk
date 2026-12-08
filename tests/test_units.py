@@ -195,3 +195,97 @@ async def test_grammar_fallback_and_failure_marking():
     assert res[0]["failed"] and res[0]["errors"] == []
     acc = accuracy(res, 8)
     assert acc["utterances"] == 0 and acc["error_free_ratio_pct"] is None and acc["failed_utterances"] == 1
+
+
+def test_validate_ignores_punctuation_only_corrections():
+    utt = {"id": "u1", "start": 0, "end": 1, "text": "Maybe rock music and, some jazz.",
+           "clean": "Maybe rock music and, some jazz.", "words": []}
+    item = {"errors": [{"span": "Maybe rock music and, some jazz.", "correction": "Maybe rock music and some jazz."},
+                       {"span": "and, some", "correction": "And some"},
+                       {"span": "rock music", "correction": "rock songs"}]}
+    assert [e["correction"] for e in validate(item, utt, 0.5)["errors"]] == ["rock songs"]
+
+
+def test_pronunciation_summary_groups_confusions():
+    from freetalk.analysis.pronunciation import summarize_pronunciation
+
+    words = [{"word": w, "t": i, "end": i + 0.3, "clarity": 0.8, "phones": []}
+             for i, w in enumerate(["I", "like", "rock", "music", "very", "much"])]
+    issues = [{"utt": "u1", "word": "rock", "t": 2, "end": 2.3, "phones": ["ɹ", "ɑː", "k"], "expected": "ɹ",
+               "heard": "l", "strength": 2.0},
+              {"utt": "u1", "word": "very", "t": 4, "end": 4.3, "phones": ["v", "ɛ", "ɹ", "i"], "expected": "v",
+               "heard": "b", "strength": 1.5},
+              {"utt": "u2", "word": "Rock", "t": 9, "end": 9.3, "phones": ["ɹ", "ɑː", "k"], "expected": "ɹ",
+               "heard": "l", "strength": 1.2}]
+    p = summarize_pronunciation([{"words": words, "issues": issues}])
+    assert p["scored_words"] == 6 and p["words_with_issues"] == 3 and p["clear_ratio_pct"] == 50.0
+    top = p["by_type"][0]
+    assert (top["label"], top["count"], top["words"]) == ("r → l", 2, ["rock"]) and top["tip"]
+
+
+def test_report_includes_pronunciation_section():
+    from freetalk.analysis.report import render
+
+    f = {k: 0 for k in ["wpm", "articulation_wpm", "mean_length_of_run", "mid_clause_pauses", "long_pauses",
+                        "fillers", "fillers_per_100", "repetitions", "fragments", "unique_words", "mattr", "words"]}
+    f.update(mid_clause_pause_mean_s=None, response_latency_mean_s=None, long_pause_list=[], repetition_list=[],
+             fragment_list=[], filler_breakdown={})
+    a = {"session": {"started_at": "2026-12-08T10:00:00", "topic": "t", "level": "intermediate", "duration_s": 60},
+         "fluency": f, "accuracy": {"utterances": 1, "error_free_ratio_pct": 100, "errors_per_100_words": 0,
+                                    "major_errors": 0}, "grammar": [], "summary": {},
+         "pronunciation": {"scored_words": 4, "words_with_issues": 1, "clear_ratio_pct": 75.0, "issues": [],
+                           "by_type": [{"label": "v → b", "count": 1, "words": ["very"], "tip": "윗니"}]}}
+    md = render(a)
+    assert "## 발음" in md and "**v → b** 1회: very" in md and "75.0%" in md
+
+
+def test_mispronounced_words_move_from_grammar_to_pronunciation():
+    from freetalk.analysis.pronunciation import G2P, misheard_words, sound_confusions
+
+    g2p = G2P()
+    pairs, other = sound_confusions(g2p(["very"])[0], g2p(["burry"])[0])
+    assert pairs == [("v", "b")] and other == 0
+    pairs, other = sound_confusions(g2p(["family"])[0], g2p(["pay"])[0] + g2p(["melee"])[0])
+    assert ("f", "p") in pairs and other == 0
+    assert sound_confusions(g2p(["parents"])[0], g2p(["pamelee"])[0])[1] > 0  # not a sound-alike
+
+    words = [{"text": t, "start": i * 0.3, "end": i * 0.3 + 0.25} for i, t in enumerate("My Burry favorite band".split())]
+    grammar = [{"id": "u1", "start": 0, "end": 1.2, "original": "My Burry favorite band", "corrected": "x",
+                "errors": [{"span": "Burry", "correction": "very", "type": "word_choice"},
+                           {"span": "band", "correction": "bands", "type": "plural"}]}]
+    moved = misheard_words(grammar, [{"id": "u1", "words": words}], g2p)
+    assert [(m["word"], m["heard_as"], m["expected"], m["heard"], m["t"]) for m in moved] == \
+        [("very", "Burry", "v", "b", 0.3)]
+    assert [e["span"] for e in grammar[0]["errors"]] == ["band"]
+
+
+def test_misheard_words_fix_corrected_text_and_drop_rewrites_of_them():
+    from freetalk.analysis.pronunciation import G2P, misheard_words
+
+    def utt(uid, text, alt):
+        return {"id": uid, "start": 0, "end": 2, "original": text, "corrected": text, "natural_alternative": alt,
+                "errors": [{"span": "Burry" if "Burry" in text else "Pamelee",
+                            "correction": "very" if "Burry" in text else "family", "type": "mispronounced"}]}
+
+    grammar = [
+        utt("u1", "My Burry favorite band is from England.", "My favorite band is from England."),  # dropped the word
+        utt("u2", "I listen with my Pamelee in the car.", "I listen with my family in the car."),  # repeats the fix
+        utt("u3", "I listen with my Pamelee in the car.", "I usually listen to it with my family while driving."),
+    ]
+    misheard_words(grammar, [{"id": g["id"], "words": []} for g in grammar], G2P())
+    assert grammar[0]["corrected"] == "My very favorite band is from England."
+    assert grammar[1]["corrected"] == "I listen with my family in the car."
+    assert [g["natural_alternative"] for g in grammar] == \
+        ["", "", "I usually listen to it with my family while driving."]
+
+
+def test_acoustic_findings_on_misheard_words_are_dropped():
+    from freetalk.analysis.pronunciation import summarize_pronunciation
+
+    words = [{"word": "Pamelee", "t": 1, "end": 1.4, "clarity": 0.6, "phones": []}]
+    acoustic = [{"utt": "u1", "word": "Pamelee", "t": 1, "end": 1.4, "phones": [], "expected": "iː", "heard": "ɪ",
+                 "strength": 1.3}]
+    moved = [{"utt": "u1", "word": "family", "heard_as": "Pamelee", "t": 1, "end": 1.4, "phones": [],
+              "expected": "f", "heard": "p", "strength": None, "source": "transcript"}]
+    p = summarize_pronunciation([{"words": words, "issues": acoustic}], moved)
+    assert [g["label"] for g in p["by_type"]] == ["f → p"]

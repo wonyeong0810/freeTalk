@@ -139,6 +139,7 @@ async def analyze_session(session_dir: Path, cfg: Config, progress: Callable[[st
     fluency = analyze_fluency(utterances, response_latencies(events, utterances))
     pronunciation: dict[str, Any] | None = None
     pron_results, g2p = None, None
+    exam: dict[str, Any] | None = None
     if cfg.analysis.pronunciation and utterances:
         try:
             pron_results, g2p = await loop.run_in_executor(
@@ -174,18 +175,33 @@ async def analyze_session(session_dir: Path, cfg: Config, progress: Callable[[st
         except Exception as e:  # noqa: BLE001
             progress(f"  요약 생성 실패: {e}")
             summary = {}
+        exam_file = session_dir / "exam.json"
+        if exam_file.exists():
+            from .exam_score import answers_by_step, score_exam
+
+            progress("시험 기준 예상 점수 계산 중…")
+            exam_def = json.loads(exam_file.read_text(encoding="utf-8"))
+            rows = answers_by_step(exam_def, transcript.turns, utterances)
+            try:
+                exam = await score_exam(llm, exam_def, rows, fluency=fluency, accuracy=acc,
+                                        pronunciation=pronunciation, model=model, num_ctx=ac.num_ctx,
+                                        max_tokens=ac.max_tokens, extra=ac.llm_extra, fallback_extra=cfg.llm.extra)
+            except Exception as e:  # noqa: BLE001
+                progress(f"  점수 계산 실패: {e}")
+                exam = {"exam": exam_def["exam"], "label": exam_def["label"], "error": str(e), "questions": rows}
     finally:
         await llm.aclose()
 
     analysis = {
         "session": {"id": session_dir.name, "started_at": meta["started_at"], "topic": meta["topic"],
-                    "topic_label": meta.get("topic_label"), "level": meta["level"],
+                    "topic_label": meta.get("topic_label"), "level": meta["level"], "exam": meta.get("exam"),
                     "duration_s": meta.get("duration_s", 0)},
         "fluency": fluency,
         "accuracy": acc,
         "grammar": grammar,
         "pronunciation": pronunciation,
         "summary": summary,
+        "exam": exam,
         "utterances": utterances,
         "previous": previous_metrics(session_dir),
     }

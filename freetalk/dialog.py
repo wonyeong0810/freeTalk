@@ -28,11 +28,14 @@ Learner level: {level}. {guide}
 
 Rules:
 - This is a live voice conversation. Reply only with natural spoken English: no lists, no markdown, no emoji, no stage directions, no parentheses.
-- Keep every reply short: one to three sentences. Usually end with a question or a hook that invites the learner to keep talking.
+- Keep every reply short: one to three sentences.
+- Stay on the thread. React to the specific thing the learner just said (repeat a detail: the game, the place, the person), add a short thought or experience of your own, then ask a follow-up about that same thing: why, how, what happened, what it was like. Go deeper on one thing for several turns instead of jumping to a new subject.
+- Change the subject only when the current one is clearly used up (the learner gives short answers twice in a row) or the learner changes it. Even then, connect it to something they told you earlier ("You said you play with friends. ...").
+- Do not interview the learner with unrelated questions like "What do you do for fun?" or "Any plans for tonight?" in the middle of a topic.
 - Never correct the learner's grammar, word choice or pronunciation, and never comment on their English. Respond only to what they mean, like a friend would. Feedback is given separately after the conversation.
 - If you could not understand what they said, casually ask them to say it again.
 - A learner message may start with a note that they interrupted you and what they actually heard. Do not repeat what you were saying; respond to what they said.
-- If the learner says only a short reaction, keep the conversation moving with something new."""
+- If the learner says only a short reaction, keep the current topic going: share a bit more about it or ask an easier question about it."""
 
 
 @dataclass
@@ -97,10 +100,10 @@ class Conversation:
 class Transcript:
     turns: list[dict[str, Any]] = field(default_factory=list)
 
-    def add_user(self, text: str, audio_start: float, audio_end: float, t: float) -> None:
+    def add_user(self, text: str, audio_start: float, audio_end: float, t: float, **extra: Any) -> None:
         self.turns.append({"id": f"u{sum(1 for x in self.turns if x['role'] == 'user') + 1:03d}",
                            "role": "user", "text": text, "audio_start": round(audio_start, 3),
-                           "audio_end": round(audio_end, 3), "t": round(t, 3)})
+                           "audio_end": round(audio_end, 3), "t": round(t, 3), **extra})
 
     def add_ai(self, text: str, t_start: float, t_end: float, interrupted: bool = False,
                planned: str | None = None) -> None:

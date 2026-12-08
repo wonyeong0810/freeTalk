@@ -51,7 +51,7 @@ function savePrefs() { try { localStorage.setItem("freetalk.prefs", JSON.stringi
 
 /* ================================================================ live connection */
 
-const store = { status: { status: "loading", message: "" }, options: null, topic: "free", custom: "", level: null };
+const store = { status: { status: "loading", message: "" }, options: null, mode: "free", custom: "", level: null };
 const listeners = new Set();
 let unmount = null;
 
@@ -131,7 +131,7 @@ function sessionRow(s) {
     : `<span class="chip warn">분석 전</span>`;
   return `<a class="card session-row" href="#/report/${esc(s.id)}">
     <div><b>${esc(s.topic_label || s.topic)}</b>
-      <div class="meta">${fmtDate(s.started_at)} · ${LEVEL_TXT[s.level] || esc(s.level)} · ${fmtTime(s.duration_s)}${s.input && s.input !== "microphone" ? " · 테스트 입력" : ""}</div></div>
+      <div class="meta">${fmtDate(s.started_at)} · ${s.exam ? `시험 모드${s.exam_score != null ? ` · 예상 ${s.exam_score}` : ""}` : (LEVEL_TXT[s.level] || esc(s.level))} · ${fmtTime(s.duration_s)}${s.input && s.input !== "microphone" ? " · 테스트 입력" : ""}</div></div>
     <div class="chips">${chips}</div>
     ${s.overall ? `<div class="overall">${esc(s.overall)}</div>` : ""}
   </a>`;
@@ -140,22 +140,19 @@ function sessionRow(s) {
 async function viewHome() {
   const [opts, sessions] = await Promise.all([getOptions(), api("/api/sessions")]);
   store.level = store.level || opts.settings.level || "intermediate";
-  const topicCard = (t) => `<button class="topic ${store.topic === t.id ? "on" : ""}" data-id="${t.id}"><b>${esc(t.label)}</b><span>${esc(t.desc)}</span></button>`;
+  const modeCard = (m) => `<div class="topic mode ${store.mode === m.id ? "on" : ""}" data-id="${m.id}" role="button" tabindex="0">
+      <b>${esc(m.label)}</b><span>${esc(m.desc)}</span>
+      ${m.id === "free" ? `<input type="text" id="custom" placeholder="주제 (선택) 예: my favorite food" value="${esc(store.custom)}">` : '<span class="badge">시험 모드</span>'}
+    </div>`;
   view.innerHTML = `<div class="page">
     <div class="page-head"><div>
-      <h1>오늘은 어떤 이야기를 해볼까요?</h1>
-      <p>주제를 고르고 시작하면 AI가 먼저 말을 걸어요. 대화 중에는 평가하지 않고, 끝나면 피드백을 정리해 드려요.</p>
+      <h1>무엇을 연습할까요?</h1>
+      <p>자유 대화는 AI가 먼저 말을 걸고, 시험 모드는 실제 시험처럼 시험관 질문과 준비·답변 시간에 맞춰 말해요. 중간에는 평가하지 않고, 끝나면 피드백과 예상 점수를 정리해 드려요.</p>
     </div></div>
     <div id="banner"></div>
-    <div class="grid topics">
-      ${opts.topics.map(topicCard).join("")}
-      <div class="topic custom ${store.topic === "custom" ? "on" : ""}" data-id="custom">
-        <b>직접 입력</b><span>원하는 주제나 상황</span>
-        <input type="text" id="custom" placeholder="예: talking about my favorite food" value="${esc(store.custom)}">
-      </div>
-    </div>
+    <div class="grid topics modes">${opts.modes.map(modeCard).join("")}</div>
     <div class="section card start-bar">
-      <div class="opts"><span class="muted">난이도</span>
+      <div class="opts" id="level-opts"><span class="muted">난이도</span>
         <div class="seg" id="level">${LEVELS.map(([k, v]) => `<button data-v="${k}" class="${store.level === k ? "on" : ""}">${v}</button>`).join("")}</div>
       </div>
       <div class="row"><span class="muted small">헤드셋을 쓰세요</span><button class="btn primary big" id="start">대화 시작</button></div>
@@ -166,11 +163,13 @@ async function viewHome() {
     </div>
   </div>`;
 
-  $$(".topic").forEach((el) => el.addEventListener("click", () => {
-    store.topic = el.dataset.id;
-    $$(".topic").forEach((x) => x.classList.toggle("on", x === el));
-    if (store.topic === "custom") $("#custom").focus();
-  }));
+  const syncMode = () => {
+    $$(".topic").forEach((x) => x.classList.toggle("on", x.dataset.id === store.mode));
+    $("#level-opts").style.visibility = store.mode === "free" ? "visible" : "hidden";
+    $("#start").textContent = store.mode === "free" ? "대화 시작" : "시험 시작";
+  };
+  $$(".topic").forEach((el) => el.addEventListener("click", () => { store.mode = el.dataset.id; syncMode(); }));
+  $("#custom").addEventListener("click", (e) => { store.mode = "free"; syncMode(); e.stopPropagation(); });
   $("#custom").addEventListener("input", (e) => { store.custom = e.target.value; });
   $$("#level button").forEach((b) => b.addEventListener("click", () => {
     store.level = b.dataset.v;
@@ -187,23 +186,15 @@ async function viewHome() {
     else banner.innerHTML = "";
   };
   refresh();
+  syncMode();
   const off = onMessage((m) => { if (m.type === "status") refresh(); });
   unmount = off;
 
   $("#start").addEventListener("click", async () => {
-    let topic, label;
-    if (store.topic === "custom") {
-      topic = store.custom.trim();
-      label = topic;
-      if (!topic) { toast("주제를 입력해 주세요"); $("#custom").focus(); return; }
-    } else {
-      const t = opts.topics.find((x) => x.id === store.topic);
-      topic = t.prompt; label = t.label;
-    }
     $("#start").disabled = true;
     try {
       await api("/api/settings", { method: "PUT", body: { level: store.level } });
-      await api("/api/session/start", { method: "POST", body: { topic, label, level: store.level } });
+      await api("/api/session/start", { method: "POST", body: { mode: store.mode, topic: store.mode === "free" ? store.custom : "", level: store.level } });
       location.hash = "#/talk";
     } catch (e) {
       toast(e.message);
@@ -222,6 +213,9 @@ const STATE_TXT = {
   responding: ["생각 중", ""],
   ai_speaking: ["AI가 말하는 중", "언제든 끼어들어도 돼요"],
   ducking: ["AI가 말하는 중", "듣고 있어요…"],
+  examiner: ["시험관이 말하는 중", "잘 듣고 질문에 답하세요"],
+  exam_prep: ["준비하세요", "아직 말하지 않아도 돼요"],
+  exam_answer: ["답변하세요", "말을 멈추면 다음 질문으로 넘어가요"],
 };
 
 async function viewTalk() {
@@ -237,6 +231,12 @@ async function viewTalk() {
         <div class="orb-wrap" id="orb" data-s="starting"><div class="orb-ring"></div><div class="orb"></div></div>
         <div class="state-label" id="state-label"></div>
         <div class="state-sub" id="state-sub"></div>
+        <div class="exam-panel" id="exam" hidden>
+          <div class="exam-head"><span id="exam-part"></span><span id="exam-num" class="muted"></span></div>
+          <div class="exam-clock" id="exam-clock"><span id="exam-phase"></span><b id="exam-left"></b></div>
+          <div class="exam-bar"><i id="exam-bar"></i></div>
+          <div class="exam-card" id="exam-card" hidden><div class="exam-card-title" id="exam-card-title"></div><div id="exam-card-text"></div></div>
+        </div>
       </div>
       <div class="talk-bottom"><button class="btn big" id="end">대화 끝내기</button></div>
       <div class="hint-line">끝내면 녹음을 다시 들으며 문법·표현·유창성 피드백을 만들어요.</div>
@@ -313,6 +313,47 @@ async function viewTalk() {
       <ul class="steps" id="steps"></ul></div>`;
   };
 
+  let exam = false;
+  let countdown = null;
+  const clock = (phase, seconds) => {
+    clearInterval(countdown);
+    $("#exam-clock").dataset.phase = phase;
+    $("#exam-phase").textContent = phase === "prep" ? "준비 시간" : phase === "answer" ? "답변 시간" : "";
+    if (!seconds) { $("#exam-left").textContent = ""; $("#exam-bar").style.width = "0"; return; }
+    const end = Date.now() + seconds * 1000;
+    const tick = () => {
+      const left = Math.max(0, (end - Date.now()) / 1000);
+      $("#exam-left").textContent = `${Math.ceil(left)}초`;
+      $("#exam-bar").style.width = `${(100 * left) / seconds}%`;
+      if (left <= 0) clearInterval(countdown);
+    };
+    tick();
+    countdown = setInterval(tick, 200);
+  };
+  const examEvent = (ev) => {
+    switch (ev.type) {
+      case "exam_start":
+        exam = true;
+        $("#exam").hidden = false;
+        $("#end").textContent = "시험 끝내기";
+        $(".hint-line").textContent = "끝나면 녹음을 다시 들으며 시험 기준 예상 점수와 피드백을 만들어요.";
+        break;
+      case "exam_step":
+        $("#exam-part").textContent = ev.part || "";
+        $("#exam-num").textContent = ev.number ? `질문 ${ev.number} / ${ev.total}` : "";
+        $("#exam-card").hidden = !ev.show;
+        $("#exam-card-title").textContent = ev.show_title || "";
+        $("#exam-card-text").textContent = ev.show || "";
+        clock("", 0);
+        break;
+      case "exam_prep": clock("prep", ev.seconds); setState("exam_prep"); break;
+      case "exam_answer": clock("answer", ev.seconds); setState("exam_answer"); break;
+      case "exam_answer_end": clock("", 0); break;
+      case "exam_no_answer": note("답변이 없어 다음 질문으로 넘어갔어요"); break;
+      case "exam_done": clock("", 0); $("#exam-part").textContent = "시험 끝"; $("#exam-num").textContent = ""; break;
+    }
+  };
+
   const handle = (m) => {
     if (m.type === "level") {
       if (["listening", "user_speaking", "endpointing"].includes(state)) orbBall.style.transform = `scale(${1 + m.v * 0.45})`;
@@ -346,7 +387,7 @@ async function viewTalk() {
     const ev = m.ev;
     if (!startedAt && ev.type !== "session_end") startTimer();  // session_start may precede this view
     switch (ev.type) {
-      case "state": setState(ev.state); break;
+      case "state": if (!(exam && ev.state === "listening")) setState(exam && ev.state === "ai_speaking" ? "examiner" : ev.state); break;
       case "user_turn_end": lastMe = bubble("me", ev.text); aiBubble = null; break;
       case "user_continued": if (lastMe) { lastMe.remove(); lastMe = null; } break;
       case "ai_chunk": chunks.set(ev.chunk, ev.text); break;
@@ -369,11 +410,12 @@ async function viewTalk() {
       case "backchannel": if (ev.text) note(`맞장구 "${ev.text}"`); break;
       case "ai_speech_end": aiBubble = null; break;
       case "error": note(`오류: ${ev.message}`); break;
+      default: if (ev.type.startsWith("exam_")) examEvent(ev);
     }
   };
 
   const off = onMessage(handle);
-  unmount = () => { off(); clearInterval(timer); };
+  unmount = () => { off(); clearInterval(timer); clearInterval(countdown); };
 
   $("#end").addEventListener("click", async (e) => {
     e.target.disabled = true;
@@ -485,7 +527,7 @@ async function viewReport(id) {
   const title = meta.topic_label || meta.topic || "대화";
   const head = `<div class="page-head"><div>
       <h1>${esc(title)}</h1>
-      <p>${fmtDate(meta.started_at)} · ${LEVEL_TXT[meta.level] || esc(meta.level || "")} · ${fmtTime(meta.duration_s)}${a ? ` · 내 발화 ${a.accuracy.utterances}개, ${a.fluency.words}단어` : ""}</p>
+      <p>${fmtDate(meta.started_at)} · ${meta.exam ? "시험 모드" : (LEVEL_TXT[meta.level] || esc(meta.level || ""))} · ${fmtTime(meta.duration_s)}${a ? ` · 내 발화 ${a.accuracy.utterances}개, ${a.fluency.words}단어` : ""}</p>
     </div>
     <div class="row"><button class="btn" id="reanalyze">다시 분석</button><button class="btn danger" id="delete">삭제</button></div>
   </div>`;
@@ -558,7 +600,27 @@ async function viewReport(id) {
           </div>`).join("") : '<div class="card empty">다른 소리로 들린 곳이 없어요.</div>'}
         <p class="muted small">녹음만으로 판단하는 자동 확인이라 틀릴 수 있어요. ▶로 직접 들어 보세요.</p>`;
 
+    const ex = a.exam;
+    const uById = Object.fromEntries((a.utterances || []).map((u) => [u.id, u]));
+    const examScoreHtml = !ex ? "" : ex.error
+      ? `<div class="banner bad">예상 점수를 계산하지 못했어요: ${esc(ex.error)}</div>`
+      : `<div class="card"><div class="exam-score"><div class="big">${esc(String(ex.overall))}${ex.level ? `<small class="muted"> · Level ${ex.level}</small>` : ""}</div>
+          <div><b>${esc(ex.label)} 예상 점수</b><div class="muted small">${esc(ex.scale)} · 녹음으로 추정한 참고용 점수예요</div></div></div>
+          <div class="crit">${ex.criteria.map((c) => `<div><b>${esc(c.name)} · ${esc(String(c.score))}</b><span class="muted small">${esc(c.comment_ko)}</span></div>`).join("")}</div>
+          ${(ex.advice_ko || []).length ? `<ul style="margin:14px 0 0;padding-left:18px">${ex.advice_ko.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}</div>`;
+    const examQHtml = !ex ? "" : ex.questions.map((q) => {
+      const us = (q.utterances || []).map((id) => uById[id]).filter(Boolean);
+      const play = us.length ? playBtn(us[0].start - 0.2, us[us.length - 1].end + 0.3) : "";
+      return `<div class="card err-card"><div class="head">${play}<span class="chip accent">${esc(q.part)}</span>
+          <span class="muted small">${q.spoken_s}초 / ${q.limit_s}초${q.accuracy_pct != null ? ` · 정확도 ${q.accuracy_pct}%` : ""}</span></div>
+        <div style="white-space:pre-wrap"><b>${esc(q.question)}</b></div>
+        <div class="sentence">${q.answer ? esc(q.answer) : '<span class="muted">(답변 없음)</span>'}</div>
+        ${q.comment_ko ? `<div class="muted">${esc(q.comment_ko)}</div>` : ""}
+        ${q.better_answer ? `<div class="natural">→ ${esc(q.better_answer)}</div>` : ""}</div>`;
+    }).join("");
+
     const tabs = [
+      ...(ex ? [["exam", `문항별 ${ex.questions.length}`, examQHtml]] : []),
       ["grammar", `문법 오류 ${withErr.reduce((n, g) => n + g.errors.length, 0)}`, grammarHtml],
       ["pauses", `막힌 지점 ${pauses.length}`, pauseHtml],
       ["natural", `더 자연스러운 표현 ${natural.length}`, naturalHtml],
@@ -568,6 +630,7 @@ async function viewReport(id) {
     ];
 
     view.innerHTML = `<div class="page">${head}
+      ${examScoreHtml}
       ${s.overall_ko ? `<div class="card summary">${esc(s.overall_ko)}</div>` : ""}
       <div class="section grid metrics">${METRICS.map((d) => metricCard(d, a)).join("")}</div>
       ${s.fluency_comment_ko ? `<p class="muted" style="margin:14px 2px 0">${esc(s.fluency_comment_ko)}</p>` : ""}

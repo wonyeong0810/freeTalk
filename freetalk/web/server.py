@@ -19,32 +19,17 @@ from pydantic import BaseModel
 
 from ..analysis.run import analyze_session
 from ..config import Config
+from ..exam import EXAMS
 from ..llm import LLMClient, ManagedServer
 from ..session import Models, run_session, warm_llm
 
 STATIC = Path(__file__).parent / "static"
 SESSION_ID = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{6}$")
 
-TOPICS = [
-    {"id": "free", "label": "자유 대화", "desc": "오늘 하루, 관심사 등 편하게",
-     "prompt": "free talk about the learner's day, plans and interests"},
-    {"id": "weekend", "label": "주말 이야기", "desc": "지난 주말과 이번 주말 계획",
-     "prompt": "what the learner did last weekend and their plans for the next one"},
-    {"id": "hobby", "label": "취미", "desc": "좋아하는 것, 요즘 빠진 것",
-     "prompt": "the learner's hobbies and what they enjoy doing in their free time"},
-    {"id": "work", "label": "일·학교", "desc": "하는 일, 공부, 동료",
-     "prompt": "the learner's job or school life, daily routine and people they work or study with"},
-    {"id": "movies", "label": "영화·드라마", "desc": "최근에 본 작품 이야기",
-     "prompt": "movies, TV shows and music the learner likes, and why"},
-    {"id": "cafe", "label": "카페 주문", "desc": "상황극: 바리스타와 손님",
-     "prompt": "Role-play. You are a friendly barista at a busy cafe; the learner is a customer ordering. "
-               "Stay in character, ask about size, milk, for here or to go, and payment."},
-    {"id": "travel", "label": "여행 중 길 묻기", "desc": "상황극: 현지인과 여행자",
-     "prompt": "Role-play. The learner is a tourist in your city asking you, a local, for directions and "
-               "recommendations. Stay in character."},
-    {"id": "interview", "label": "영어 면접", "desc": "상황극: 면접관과 지원자",
-     "prompt": "Role-play. You are a friendly interviewer for an office job. Ask typical interview questions "
-               "one at a time and follow up on the learner's answers. Stay in character."},
+FREE_TOPIC = "free talk about the learner's day, plans and interests"
+MODES = [
+    {"id": "free", "label": "자유 대화", "desc": "오늘 하루, 관심사 등 편하게. 주제를 적으면 그 이야기로 시작해요"},
+    *({"id": k, **v} for k, v in EXAMS.items()),
 ]
 
 VOICES = [
@@ -183,13 +168,21 @@ class FreeTalkApp:
 
     # ---------------------------------------------------------------- sessions
 
-    def start_session(self, topic: str, label: str, level: str) -> None:
+    def start_session(self, mode: str, topic: str, level: str) -> None:
         if self.mic_testing:
             raise HTTPException(409, "마이크 테스트가 끝난 뒤 시작하세요")
         if self.status != "ready":
             raise HTTPException(409, "지금은 대화를 시작할 수 없습니다: " + (self.message or self.status))
-        self.cfg.session.topic = topic
-        self.cfg.session.topic_label = label
+        if mode in EXAMS:
+            self.cfg.session.exam = mode
+            self.cfg.session.topic = EXAMS[mode]["label"] + " speaking test"
+            self.cfg.session.topic_label = EXAMS[mode]["label"]
+        elif mode == "free":
+            self.cfg.session.exam = ""
+            self.cfg.session.topic = topic.strip() or FREE_TOPIC
+            self.cfg.session.topic_label = topic.strip() or "자유 대화"
+        else:
+            raise HTTPException(400, f"알 수 없는 모드: {mode}")
         self.cfg.session.level = level
         self.stop_event = asyncio.Event()
         self.set_status("talking", "대화 준비 중")
@@ -325,13 +318,15 @@ class FreeTalkApp:
                 "id": d.name, "started_at": meta.get("started_at"), "topic": meta.get("topic"),
                 "topic_label": meta.get("topic_label") or meta.get("topic"), "level": meta.get("level"),
                 "duration_s": meta.get("duration_s"), "input": meta.get("input"), "analyzed": False,
+                "exam": meta.get("exam"),
             }
             a = d / "analysis.json"
             if a.exists():
                 try:
                     data = json.loads(a.read_text(encoding="utf-8"))
                     f, acc = data["fluency"], data["accuracy"]
-                    item.update(analyzed=True, overall=(data.get("summary") or {}).get("overall_ko"), metrics={
+                    item.update(analyzed=True, overall=(data.get("summary") or {}).get("overall_ko"),
+                                exam_score=(data.get("exam") or {}).get("overall"), metrics={
                         "error_free_ratio_pct": acc.get("error_free_ratio_pct"),
                         "errors_per_100_words": acc.get("errors_per_100_words"),
                         "wpm": f.get("wpm"), "mean_length_of_run": f.get("mean_length_of_run"),
@@ -346,8 +341,8 @@ class FreeTalkApp:
 
 
 class StartBody(BaseModel):
-    topic: str
-    label: str = ""
+    mode: str = "free"
+    topic: str = ""
     level: str = "intermediate"
 
 
@@ -401,7 +396,7 @@ def create_app(cfg: Config, test_input: Path | None = None) -> FastAPI:
             devices = list_devices()
         except Exception as e:  # noqa: BLE001
             devices = {"inputs": [], "outputs": [], "error": str(e)}
-        return {"topics": TOPICS, "voices": VOICES, "settings": ft.settings(), "devices": devices,
+        return {"modes": MODES, "voices": VOICES, "settings": ft.settings(), "devices": devices,
                 "test_mode": test_input is not None, "model": cfg.llm.model}
 
     @app.put("/api/settings")
@@ -412,7 +407,7 @@ def create_app(cfg: Config, test_input: Path | None = None) -> FastAPI:
 
     @app.post("/api/session/start")
     async def start(body: StartBody) -> dict[str, Any]:
-        ft.start_session(body.topic, body.label or body.topic, body.level)
+        ft.start_session(body.mode, body.topic, body.level)
         return ft.status_dict()
 
     @app.post("/api/session/stop")

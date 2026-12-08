@@ -300,3 +300,26 @@ input[type=range] { width: 100%; accent-color: var(--accent); }
 .mic-test { padding: 4px 0 14px; display: grid; gap: 10px; }
 .meter { height: 8px; border-radius: 999px; background: var(--surface-2); overflow: hidden; }
 .meter > div { height: 100%; width: 0; background: var(--ok); transition: width .08s linear; }
+
+/* ------------------------------------------------------------ modes & exam */
+.modes { grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); }
+.mode { display: flex; flex-direction: column; gap: 4px; min-height: 118px; }
+.mode b { font-size: 17px; }
+.mode input { margin-top: auto; }
+.mode .badge { margin-top: auto; align-self: flex-start; font-size: 12px; color: var(--accent); background: var(--accent-soft); border-radius: 999px; padding: 2px 9px; }
+.exam-panel { width: min(560px, 100%); display: flex; flex-direction: column; gap: 10px; }
+.exam-head { display: flex; justify-content: space-between; font-weight: 600; }
+.exam-clock { display: flex; justify-content: space-between; align-items: baseline; min-height: 26px; }
+.exam-clock b { font-size: 22px; font-variant-numeric: tabular-nums; }
+.exam-clock[data-phase="prep"] { color: var(--warn); }
+.exam-clock[data-phase="answer"] { color: var(--ok); }
+.exam-bar { height: 6px; background: var(--surface-2); border-radius: 3px; overflow: hidden; }
+.exam-bar i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .2s linear; }
+.exam-card { border: 1px solid var(--border); background: var(--surface); border-radius: 12px; padding: 14px 16px; white-space: pre-wrap; line-height: 1.55; max-height: 40vh; overflow: auto; }
+.exam-card-title { font-weight: 600; margin-bottom: 6px; color: var(--muted); font-size: 13px; }
+.exam-score { display: flex; gap: 18px; align-items: center; flex-wrap: wrap; }
+.exam-score .big { font-size: 34px; font-weight: 700; color: var(--accent); }
+.crit { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; margin-top: 12px; }
+.crit > div { border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
+.crit b { display: block; }
+[hidden] { display: none !important; }

@@ -42,6 +42,30 @@ def render(a: dict[str, Any]) -> str:
     w(f"- 주제: {a['session']['topic']}  ·  난이도: {a['session']['level']}")
     w(f"- 대화 시간: {ts(a['session']['duration_s'])}  ·  내 발화 {acc['utterances']}개, {f['words']}단어\n")
 
+    ex = a.get("exam")
+    if ex:
+        w(f"## {ex['label']} 예상 점수\n")
+        if ex.get("error"):
+            w(f"점수를 계산하지 못했어요: {ex['error']}\n")
+        else:
+            level = f" (Level {ex['level']})" if ex.get("level") else ""
+            w(f"**{ex['overall']}{level}**  ·  {ex['scale']}. 녹음으로 추정한 참고용 점수예요.\n")
+            for c in ex["criteria"]:
+                w(f"- **{c['name']}** {c['score']}: {c['comment_ko']}")
+            w("")
+            for tip in ex.get("advice_ko", []):
+                w(f"- {tip}")
+            w("")
+        w("### 문항별\n")
+        for q in ex["questions"]:
+            acc_txt = f" · 정확도 {q['accuracy_pct']}%" if "accuracy_pct" in q else ""
+            w(f"**[{q['part']}] {q['question']}**  ({q['spoken_s']}초 / {q['limit_s']:g}초{acc_txt})\n")
+            w(f"> {q['answer'] or '(답변 없음)'}\n")
+            if q.get("comment_ko"):
+                w(q["comment_ko"] + "\n")
+            if q.get("better_answer"):
+                w(f"→ 예시 답변: {q['better_answer']}\n")
+
     if s.get("overall_ko"):
         w("## 한눈에 보기\n")
         w(s["overall_ko"] + "\n")

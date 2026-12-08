@@ -17,6 +17,7 @@ from .audio import FileMic, Playback, SoundDeviceMic, SoundDeviceOutput, Virtual
 from .config import Config, level_params
 from .dialog import Conversation, Transcript, system_prompt
 from .engine import CascadedEngine
+from .exam import ExamEngine, build_script
 from .events import EventLog, Listener
 from .llm import LLMClient
 
@@ -140,15 +141,26 @@ async def run_session(cfg: Config, models: Models, llm: LLMClient, *, input_wav:
     else:
         output = VirtualOutput(playback, cfg.audio.out_rate, cfg.audio.out_block, recorder=ai_rec)
 
-    convo = Conversation(system_prompt(cfg.session.topic, cfg.session.level, cfg.session.ai_name),
-                         max_turns=cfg.llm.max_history_turns)
     transcript = Transcript()
-    engine = CascadedEngine(cfg, vad=models.vad, asr=models.asr, tts=models.tts, llm=llm, playback=playback,
-                            log=log, convo=convo, transcript=transcript, asr_executor=models.asr_ex,
-                            tts_executor=models.tts_ex, patience=patience * cfg.session.patience_scale)
+    exam = cfg.session.exam or None
+    engine: CascadedEngine | ExamEngine
+    if exam:
+        models.tts.speed = cfg.tts.speed  # examiners speak at normal speed
+        script = build_script(exam)
+        (session_dir / "exam.json").write_text(json.dumps(script.to_dict(), ensure_ascii=False, indent=2),
+                                               encoding="utf-8")
+        engine = ExamEngine(cfg, script, vad=models.vad, asr=models.asr, tts=models.tts, playback=playback,
+                            log=log, transcript=transcript, asr_executor=models.asr_ex,
+                            tts_executor=models.tts_ex)
+    else:
+        convo = Conversation(system_prompt(cfg.session.topic, cfg.session.level, cfg.session.ai_name),
+                             max_turns=cfg.llm.max_history_turns)
+        engine = CascadedEngine(cfg, vad=models.vad, asr=models.asr, tts=models.tts, llm=llm, playback=playback,
+                                log=log, convo=convo, transcript=transcript, asr_executor=models.asr_ex,
+                                tts_executor=models.tts_ex, patience=patience * cfg.session.patience_scale)
 
     meta = {"started_at": started_at, "topic": cfg.session.topic, "topic_label": cfg.session.topic_label,
-            "level": cfg.session.level, "engine": "cascaded",
+            "level": cfg.session.level, "engine": "exam" if exam else "cascaded", "exam": exam,
             "input": str(input_wav) if input_wav else "microphone", "config": asdict(cfg)}
     (session_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 

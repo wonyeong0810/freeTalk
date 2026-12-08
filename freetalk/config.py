@@ -106,6 +106,7 @@ class SessionConfig:
     data_dir: str = "data"
     ai_name: str = "Alex"
     patience_scale: float = 1.0  # multiplies how long we wait before treating a pause as the end of a turn
+    exam: str = ""  # "" (free talk) | ielts | toefl | toeic
 
 
 @dataclass
